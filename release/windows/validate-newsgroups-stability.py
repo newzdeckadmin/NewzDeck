@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+"""Newsgroups stability checks. Each test names the review item it protects."""
+import contextlib
+import io
+import os
+import socket
+import sys
+import threading
+import time
+
+import newsgroups_fixture as fx
+
+S, ROOT = fx.load_server()
+TESTS = []
+
+
+def test(func):
+    TESTS.append(func)
+    return func
+
+
+def check(value, detail=''):
+    if not value:
+        raise AssertionError(detail)
+
+
+def session(number, group='alt.x', stop=False):
+    token = f'ownerowner.{number}'
+    S.register_browse_session('p', group, token, stop=stop)
+    return S.browse_session_cancel_check('p', group, token)
+
+
+@test
+def t1_cancel_check_does_not_wait_for_the_lock():
+    cancel = session(1)
+    started, done = threading.Event(), threading.Event()
+
+    def hold():
+        with S._BROWSE_SESSION_LOCK:
+            started.set()
+            done.wait(5)
+
+    threading.Thread(target=hold, daemon=True).start()
+    started.wait(5)
+    finished = threading.Event()
+    threading.Thread(target=lambda: (cancel(), finished.set()), daemon=True).start()
+    ok = finished.wait(1)
+    done.set()
+    check(ok, 'a live request waited for the shared lock')
+
+
+@test
+def t1_cancel_check_still_stops_old_work():
+    old, calls = session(2), []
+    old.on_cancel = lambda: calls.append(1)
+    old()
+    newer = session(3, group='alt.y')
+    newer()
+    for dead in (old,):
+        try:
+            dead()
+        except S.BrowseSessionCancelled:
+            pass
+        else:
+            raise AssertionError('work for the old group kept going')
+    check(calls == [1], f'cancel callback ran {len(calls)} times')
+    newer.preempt()
+    try:
+        newer()
+    except S.BrowseSessionCancelled:
+        pass
+    else:
+        raise AssertionError('preempted work kept going')
+    session(4)
+    stopped = S.browse_session_cancel_check('p', 'alt.x', 'ownerowner.4')
+    session(5, stop=True)
+    try:
+        stopped()
+    except S.BrowseSessionCancelled:
+        pass
+    else:
+        raise AssertionError('Stop did not cancel')
+
+
+@test
+def s4_dropped_connection_is_replaced_silently():
+    provider = fx.FakeProvider()
+    client = fx.Client(S, provider)
+    check(client.page(1)[0] == 200, 'first page failed')
+    provider.drop_all()
+    status, data = client.page(2)
+    check(status == 200, f'page after a drop returned {status}: {data.get("error")}')
+    # Some providers say goodbye with a 400 line before closing.
+    provider.log.clear()
+    provider.goodbye = True
+    status, data = client.page(3)
+    check(status == 200, f'page after a 400 goodbye returned {status}: {data.get("error")}')
+    check(provider.log.count('CONNECT') == 1, f'reconnected {provider.log.count("CONNECT")} times')
+
+
+@test
+def s4_reused_connection_does_not_repeat_group():
+    provider = fx.FakeProvider()
+    client = fx.Client(S, provider)
+    client.page(1)
+    provider.log.clear()
+    client.page(2)
+    check(provider.log == ['GROUP', 'OVER'], provider.log)
+
+
+@test
+def s4_error_codes_say_whether_to_retry():
+    provider = fx.FakeProvider()
+    client = fx.Client(S, provider)
+    provider.password_ok = False
+    status, data = client.page(1)
+    check(status == 400 and data.get('code') == 'authentication', (status, data))
+    check(provider.log.count('CONNECT') == 1, 'a wrong password was tried again')
+    provider.password_ok = True
+    provider.drop_next = 50
+    status, data = client.page(2)
+    check(status == 503 and data.get('code') == 'connection', (status, data))
+    check('local' not in data['error'], data['error'])
+    check(provider.log.count('CONNECT') <= 3, 'kept reconnecting')
+    provider.drop_next = 0
+    check(client.page(3)[0] == 200, 'did not recover')
+    status, data = client.post('/api/articles', {'provider_id': 'p', 'group': ''})
+    check(status == 400, (status, data))
+
+
+@test
+def d7_over_is_not_retried_when_missing():
+    provider = fx.FakeProvider(over=False)
+    client = fx.Client(S, provider)
+    client.page(1)
+    provider.log.clear()
+    client.page(2)
+    check(provider.log == ['GROUP', 'XOVER'], provider.log)
+
+
+@test
+def d2_encryption_settings_are_shared():
+    check(S._shared_ssl_context() is S._shared_ssl_context(), 'built twice')
+
+
+def run_search(provider, query='', **filters):
+    client = fx.Client(S, provider)
+    status, data = client.post('/api/group-search/start', {'provider_id': 'p', 'group': client.group, 'query': query, 'filters': filters})
+    check(status == 200, data)
+    job = data['search']
+    deadline = time.time() + 60
+    while job['status'] in ('queued', 'scanning') and time.time() < deadline:
+        time.sleep(0.03)
+        job = client.post('/api/group-search/status', {'id': job['id']})[1]['search']
+    results = client.post('/api/group-search/results', {'id': job['id'], 'page': 1, 'page_size': 500})[1]
+    return job, results['articles']
+
+
+def mixed_row(number):
+    """One 100 MB archive in 140 parts, one 2 MB archive in 3 parts, and small pictures."""
+    if 1001 <= number <= 1140:
+        return fx.header_row(number, f'"big.part01.rar" yEnc ({number - 1000}/140)')
+    if 1201 <= number <= 1203:
+        size = 739000 if number < 1203 else 90000
+        return fx.header_row(number, f'"small.rar" yEnc ({number - 1200}/3)', size=size)
+    return fx.header_row(number, f'"IMG_{number:06d}.jpg" yEnc (1/1)', size=400000)
+
+
+@test
+def f1_archive_search_filter_works():
+    job, found = run_search(fx.FakeProvider(high=2000, row=mixed_row), kind='archives')
+    check(job['status'] == 'completed', job)
+    check({a['media']['filename'] for a in found} == {'big.part01.rar', 'small.rar'}, [a['subject'] for a in found])
+
+
+@test
+def f2_size_filter_uses_the_whole_post():
+    provider = fx.FakeProvider(high=2000, row=mixed_row)
+    job, found = run_search(provider, min_bytes=10_000_000)
+    check([a['segment_count'] for a in found] == [140], [(a['subject'], a['segment_count']) for a in found])
+    check(job['match_posts'] == 1, job['match_posts'])
+    job, found = run_search(provider, query='rar', max_bytes=10_000_000)
+    check([a['segment_count'] for a in found] == [3], [(a['subject'], a['segment_count']) for a in found])
+    job, found = run_search(provider, min_bytes=300_000, max_bytes=500_000)
+    check(len(found) == 500 and all(a['bytes'] == 400000 for a in found), len(found))
+    job, found = run_search(provider, query='rar', min_bytes=1_000_000, max_bytes=5_000_000)
+    check([a['segment_count'] for a in found] == [3], [(a['subject'], a['segment_count']) for a in found])
+
+
+@test
+def f3_search_stops_at_the_date_limit():
+    old, new = 'Tue, 01 Jan 2019 12:00:00 +0000', fx.recent_date()
+    provider = fx.FakeProvider(high=400_000, row=lambda n: fx.header_row(n, date=new if n > 380_000 or n % 997 == 0 else old))
+    job, found = run_search(provider, kind='images', age_days=30)
+    check(job['status'] == 'completed', job)
+    check(job['reached_date_limit'], job)
+    check(job['scanned_headers'] < 120_000, f"scanned {job['scanned_headers']:,}")
+    check(job['match_headers'] >= 20_000, job['match_headers'])
+
+
+@test
+def f3_search_matches_are_capped():
+    S.GroupSearchManager.MAX_MATCH_HEADERS, before = 9000, S.GroupSearchManager.MAX_MATCH_HEADERS
+    try:
+        job, found = run_search(fx.FakeProvider(high=400_000), kind='images')
+    finally:
+        S.GroupSearchManager.MAX_MATCH_HEADERS = before
+    check(job['status'] == 'completed' and job['reached_match_limit'], job)
+    check(9000 <= job['match_headers'] <= 9000 + 4 * 8000, job['match_headers'])
+    check(len(found) == 500, len(found))
+    check(not S.GROUP_SEARCH_MANAGER.jobs[job['id']]['matches'], 'kept both the raw and grouped copies')
+
+
+@test
+def f3_old_searches_are_released():
+    manager = S.GroupSearchManager()
+    for number in range(3):
+        manager.jobs[str(number)] = {'id': str(number), 'status': 'completed', 'last_used': time.time() - (4000 if number == 0 else number),
+                                     'match_headers': 150_000, 'completed_at': time.time()}
+    manager._prune()
+    check('0' not in manager.jobs, 'an idle search was kept')
+    check('1' in manager.jobs and '2' not in manager.jobs, list(manager.jobs))
+
+
+def preview_file(name, size, age_seconds):
+    path = S.CACHE_DIR / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'x' * size)
+    stamp = time.time() - age_seconds
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+@test
+def s5_temporary_previews_have_a_size_limit():
+    before = S.PREVIEW_CACHE_MAX_BYTES
+    S.PREVIEW_CACHE_MAX_BYTES = 1_000_000
+    try:
+        files = [preview_file(f'{n:024x}.mp4', 200_000, 3600 + 60 * (10 - n)) for n in range(10)]
+        watched = files[0]
+        with S._preview_lock:
+            S._preview_tokens[watched.stem] = {'path': str(watched), 'created': time.time() - 4000, 'used': time.time()}
+        building = preview_file('now.mp4.part', 300_000, 1)
+        S.cleanup_preview_cache(force=True)
+        left = [f for f in files if f.exists()]
+        check(watched.exists(), 'a preview being watched was removed')
+        check(building.exists(), 'a file being written was removed')
+        check(sum(f.stat().st_size for f in left) + 300_000 <= 1_000_000, f'{len(left)} files left')
+        check(files[-1] in left, 'the newest preview was removed first')
+    finally:
+        S.PREVIEW_CACHE_MAX_BYTES = before
+
+
+@test
+def s6_build_locks_are_released():
+    import gc
+    for number in range(500):
+        with S._preview_build_lock(f'lock-{number}'):
+            pass
+    gc.collect()
+    check(not [k for k in list(S._preview_build_locks) if str(k).startswith('lock-')], len(S._preview_build_locks))
+    first = S._preview_build_lock('same')
+    check(first is S._preview_build_lock('same'), 'two locks for one preview')
+
+
+@test
+def s6_thumbnail_list_forgets_no_answers():
+    S._THUMB_CATALOG_READY = True
+    size = len(S._THUMB_CATALOG)
+    for number in range(200):
+        check(S.thumbnail_prefers_full_preview(f'{number:032x}') is False)
+    check(len(S._THUMB_CATALOG) == size, 'remembered thumbnails that do not exist')
+
+
+@test
+def s6_old_markers_are_removed():
+    S.THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    old = [S.THUMB_CACHE_DIR / f'{"a" * 32}.small.json', S.THUMB_CACHE_DIR / f'{"b" * 32}.full']
+    new = S.THUMB_CACHE_DIR / f'{"c" * 32}.full'
+    for path in (*old, new):
+        path.write_text('{}')
+    for path in old:
+        os.utime(path, (time.time() - 90 * 86400,) * 2)
+    S.cleanup_thumbnail_cache(force=True)
+    check(not any(p.exists() for p in old) and new.exists(), 'wrong markers removed')
+
+
+@test
+def s6_thumbnail_removed_during_scan_stays_removed():
+    token = 'd' * 32
+    S.THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = S.THUMB_CACHE_DIR / f'{token}.jpg'
+    path.write_bytes(bytes.fromhex('ffd8ff') + b'x' * 100)
+    real, S.image_dimensions = S.image_dimensions, lambda p: (S._thumbnail_catalog_remove(token), (10, 10))[1]
+    S._THUMB_CATALOG_BUILDING = True
+    try:
+        S._thumbnail_catalog_build()
+    finally:
+        S.image_dimensions = real
+    check(token not in S._THUMB_CATALOG, 'a removed thumbnail came back')
+
+
+@test
+def s7_name_lookup_connections_close():
+    body = fx.yenc(b'0123456789' * 50, name='set.sfv')
+    provider = fx.FakeProvider(body=lambda target: body)
+    record = provider.record()
+    item = {'article': 5, 'message_id': '<5@n>', 'bytes': 700, 'segments': [{'article': 5, 'message_id': '<5@n>', 'part': 1, 'bytes': 700}]}
+    worker = threading.Thread(target=lambda: (S._probe_small_metadata(record, 'alt.x', item, 'set.sfv'), time.sleep(5)), daemon=True)
+    worker.start()
+    deadline = time.time() + 2
+    while not provider.commands('BODY') and time.time() < deadline:
+        time.sleep(0.02)
+    check(provider.commands('BODY'), provider.log)
+    deadline = time.time() + S.PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS + 1.5
+    while provider.open and time.time() < deadline:
+        time.sleep(0.05)
+    check(not provider.open, 'the connection stayed open')
+
+
+@test
+def s8_idle_web_connections_end():
+    client = fx.Client(S, fx.FakeProvider())
+    before, S.AppHandler.IDLE_SECONDS = S.AppHandler.IDLE_SECONDS, 0.3
+    try:
+        sock = socket.create_connection(('127.0.0.1', client.httpd.server_port))
+        sock.settimeout(3)
+        started = time.perf_counter()
+        check(sock.recv(1) == b'', 'the idle connection stayed open')
+        check(time.perf_counter() - started < 2)
+        # A slow answer is not an idle connection.
+        real, S.AppHandler.articles_api = S.AppHandler.articles_api, lambda self, data: (time.sleep(1), self._json(200, {'ok': 1}))[1]
+        try:
+            check(client.page(1)[0] == 200)
+        finally:
+            S.AppHandler.articles_api = real
+    finally:
+        S.AppHandler.IDLE_SECONDS = before
+
+
+def index_posts(first, count):
+    return [{'article': n, 'message_id': f'<{n}@x>', 'subject': f'Album "IMG_{n}.jpg" yEnc (1/1)', 'from': 'P <p@x>',
+             'date': f'Tue, 01 Dec 2026 {n // 3600 % 24:02d}:{n // 60 % 60:02d}:{n % 60:02d} +0000', 'bytes': 739000,
+             'media': {'kind': 'image', 'filename': f'IMG_{n}.jpg', 'extension': 'jpg'}, 'complete': True,
+             'segments': [{'article': n, 'message_id': f'<{n}@x>', 'part': 1, 'bytes': 739000}],
+             'segment_count': 1, 'segment_total': 1} for n in range(first, first + count)]
+
+
+@test
+def s3_full_index_saves_quickly():
+    import sqlite3
+    from header_index import LocalHeaderIndex
+    folder = ROOT / 'idx'
+    folder.mkdir()
+    store = LocalHeaderIndex(folder)
+    store.set_group_enabled('a', 'alt.x', True)
+    slow, number, trims = [], 1, 0
+    while trims < 4:
+        started = time.perf_counter()
+        result = store.ingest_articles('a', 'alt.x', index_posts(number, 1500), range_start=number, range_end=number + 1499,
+                                       group_low=1, group_high=10**7, limit_mb=32)
+        slow.append((time.perf_counter() - started) * 1000)
+        trims += bool(result['evicted'])
+        number += 1500
+    check(max(slow) < 2500, f'slowest save {max(slow):.0f} ms')
+    check(store.disk_usage_bytes() < 32 * 1024 * 1024 * 1.3, store.disk_usage_bytes())
+    status = store.status('a', 'alt.x')
+    check(status['group']['high_article'] == number - 1, 'newest posts were removed')
+    found = store.search('a', f'IMG_{number - 1}')
+    check(found['total'] == 1 and store.search('a', 'IMG_1.jpg')['total'] == 0, found['total'])
+    check(store.rebuild()['ok'], 'the index failed its integrity check')
+
+
+@test
+def s3_old_index_files_still_work():
+    import sqlite3
+    from contextlib import closing
+    from header_index import LocalHeaderIndex
+    folder = ROOT / 'idx-old'
+    folder.mkdir()
+    with closing(sqlite3.connect(folder / LocalHeaderIndex.DB_NAME)) as conn:
+        conn.execute('PRAGMA auto_vacuum=NONE')
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('CREATE TABLE filler (x)')
+        conn.commit()
+    store = LocalHeaderIndex(folder)
+    store.set_group_enabled('a', 'alt.x', True)
+    for number in range(1, 9001, 1500):
+        store.ingest_articles('a', 'alt.x', index_posts(number, 1500), limit_mb=-2_000_000)
+    check(store.disk_usage_bytes() < 3_500_000, store.disk_usage_bytes())
+    check(store.search('a', 'IMG_9000')['total'] == 1 and store.rebuild()['ok'])
+
+
+@test
+def d4_page_is_sent_before_it_is_indexed():
+    client = fx.Client(S, fx.FakeProvider())
+    saved, real = [], S.HEADER_INDEX.ingest_articles
+    real_settings, S.AppHandler._header_index_settings_values = S.AppHandler._header_index_settings_values, lambda self: (True, 256)
+    S.HEADER_INDEX.ingest_articles = lambda *a, **k: (time.sleep(0.8), saved.append(1))
+    try:
+        started = time.perf_counter()
+        check(client.page(1)[0] == 200)
+        check(time.perf_counter() - started < 0.6, 'the page waited for the index')
+        S.HEADER_INDEX_WRITER.settled()
+        check(saved == [1], saved)
+        for number in range(200):
+            S.HEADER_INDEX_WRITER.submit('a', 'g', [])
+        check(len(S.HEADER_INDEX_WRITER.pending) <= S.HEADER_INDEX_WRITER.MAX_PENDING, 'the waiting list has no limit')
+        S.HEADER_INDEX_WRITER.pending.clear()
+    finally:
+        S.HEADER_INDEX.ingest_articles = real
+        S.AppHandler._header_index_settings_values = real_settings
+
+
+@test
+def d4_connection_is_free_while_posts_are_grouped():
+    client = fx.Client(S, fx.FakeProvider())
+    real, busy = S.group_articles, []
+
+    def watched(articles):
+        busy.append(sum(bool(h.get('busy')) for pool in S.BROWSE_HEADER_POOL.pools.values() for h in pool))
+        return real(articles)
+
+    S.group_articles = watched
+    try:
+        check(client.page(1)[0] == 200)
+    finally:
+        S.group_articles = real
+    check(busy == [0], f'connections held while grouping: {busy}')
+
+
+@test
+def d4_waiting_for_a_page_uses_a_small_reply():
+    provider = fx.FakeProvider()
+    client = fx.Client(S, provider)
+    status, page = client.page(1)
+    check(status == 200 and page['articles'])
+    with S.ARTICLE_PAGE_CACHE_LOCK:
+        for key, entry in S.ARTICLE_PAGE_CACHE.items():
+            if key[1] == client.group:
+                entry['payload'] = {**entry['payload'], 'smart_binary_pending': True}
+    commands = len(provider.log)
+    status, waiting = client.page(1, progressive=True, pending_status=True)
+    check(status == 200 and waiting == {'smart_binary_pending': True}, str(waiting)[:200])
+    status, full = client.page(1, progressive=True)
+    check(full['articles'] and len(provider.log) == commands, 'asked the provider again')
+    with S.ARTICLE_PAGE_CACHE_LOCK:
+        for key, entry in S.ARTICLE_PAGE_CACHE.items():
+            if key[1] == client.group:
+                entry['payload'] = {**entry['payload'], 'smart_binary_pending': False}
+    check(len(client.page(1, progressive=True, pending_status=True)[1]['articles']) == len(page['articles']))
+
+
+@test
+def d5_found_names_keep_loaded_pages():
+    provider = fx.FakeProvider(row=lambda n: fx.header_row(n, f'"{n:032x}" yEnc (1/1)'))
+    client = fx.Client(S, provider)
+    page = client.page(1)[1]
+    post = page['articles'][0]
+    commands = len(provider.log)
+    real = S._resolve_article_name_worker
+    S._resolve_article_name_worker = lambda p, pid, group, item, **k: {
+        'client_key': item['client_key'], 'resolved': True, 'filename': 'found.jpg',
+        '_cache_key': S._name_resolution_cache_key(pid, group, item),
+        '_cache_entry': {'filename': 'found.jpg', 'source': 'yEnc header', 'confidence': 'high', 'ts': time.time()}}
+    try:
+        status, reply = client.post('/api/articles/resolve-names', {'provider_id': 'p', 'group': client.group,
+                                    'items': [{**post, 'client_key': 'k'}]})
+    finally:
+        S._resolve_article_name_worker = real
+    check(status == 200 and reply['resolved'] == 1, reply)
+    again = client.page(1)[1]
+    check(len(provider.log) == commands, 'the loaded page was thrown away')
+    named = [a for a in again['articles'] if a['article'] == post['article']][0]
+    check((named.get('media') or {}).get('filename') == 'found.jpg', named.get('media'))
+    check(len(again['articles']) == len(page['articles']))
+
+
+@test
+def d5_name_file_is_saved_later_and_on_exit():
+    writes, real = [], S._atomic_text_write
+    S._save_name_resolution_cache()
+    S._atomic_text_write = lambda path, text, **k: (writes.append(str(path)) if 'name-resolution' in str(path) else None, real(path, text, **k))[1]
+    try:
+        for n in range(20):
+            S._store_name_resolution_entries([(f'later{n}', {'filename': f'{n}.jpg', 'ts': time.time()})])
+        check(not writes, f'saved at once, {len(writes)} times')
+        S._save_name_resolution_cache()
+        check(len(writes) == 1, writes)
+        saved = S.json_read(S.NAME_RESOLUTION_CACHE_FILE, {})['entries']
+        check(all(f'later{n}' in saved for n in range(20)) and 'ts' in saved['later0'])
+        S._save_name_resolution_cache()
+        check(len(writes) == 1, 'saved again with nothing new')
+        # A failed save is tried again and loses nothing.
+        S._store_name_resolution_entries([('retry', {'filename': 'r.jpg', 'ts': time.time()})])
+        working, S._atomic_text_write = S._atomic_text_write, lambda *a, **k: (_ for _ in ()).throw(PermissionError('busy'))
+        S._save_name_resolution_cache()
+        S._atomic_text_write = working
+        S._save_name_resolution_cache()
+        check('retry' in S.json_read(S.NAME_RESOLUTION_CACHE_FILE, {})['entries'], 'the failed save was lost')
+    finally:
+        S._atomic_text_write = real
+
+
+@test
+def h2_slow_rename_does_not_hold_other_work():
+    import threading
+    folder = ROOT / 'rename'
+    folder.mkdir()
+    source, target = folder / 'a', folder / 'b'
+    source.write_bytes(b'x')
+    renaming, release = threading.Event(), threading.Event()
+
+    class Slow(type(source)):
+        def replace(self, other):
+            renaming.set()
+            release.wait(5)
+            return super().replace(other)
+
+    checks = []
+    worker = threading.Thread(target=S._replace_browse_output, args=(Slow(source), target, lambda: checks.append(1)))
+    worker.start()
+    check(renaming.wait(2))
+    free = S._BROWSE_SESSION_LOCK.acquire(timeout=0.5)
+    if free:
+        S._BROWSE_SESSION_LOCK.release()
+    release.set()
+    worker.join(5)
+    check(free, 'other work waited for the rename')
+    check(target.read_bytes() == b'x' and len(checks) == 2, f'cancel checks: {len(checks)}')
+
+
+@test
+def h2_settings_are_read_once_per_change():
+    reads, real = [], S.json_read
+    S.json_write(S.SETTINGS_FILE, {'preview_limit_mb': 50})
+    S.json_read = lambda path, default: (reads.append(path), real(path, default))[1]
+    try:
+        for _ in range(20):
+            check(S.current_settings()['preview_limit_mb'] == 50)
+        check(len(reads) <= 1, len(reads))
+        S.current_settings()['preview_limit_mb'] = 1
+        check(S.current_settings()['preview_limit_mb'] == 50, 'a caller changed the shared copy')
+        S.json_write(S.SETTINGS_FILE, {'preview_limit_mb': 75})
+        check(S.current_settings()['preview_limit_mb'] == 75, 'a saved change was missed')
+    finally:
+        S.json_read = real
+
+
+@test
+def h2_brief_status_gap_keeps_full_speed():
+    import threading
+    from sab_engine import SabDownloadManager
+    sab = SabDownloadManager.__new__(SabDownloadManager)
+    sab._queue_sample_lock, sab._queue_sample_ts = threading.Lock(), time.time()
+    sab._queue_sample_pair = ({'queue': {'slots': []}}, {})
+    real, S.DOWNLOAD_MANAGER = S.DOWNLOAD_MANAGER, sab
+    ceiling = lambda: S._ACCOUNT_CAPACITY._ceiling({'host': 'h', 'connections': 30})
+    try:
+        check(ceiling() == 30)
+        sab._queue_sample_ts = time.time() - 10
+        check(ceiling() == 30, 'a short gap slowed previews')
+        check(not sab.allows_speculative_connections(), 'background work must wait for a fresh status')
+        sab._idle_confirmed_ts = time.time() - 31
+        check(ceiling() == 10, 'an old status was trusted')
+        sab._idle_confirmed_ts = time.time()
+        sab._queue_sample_ts, sab._queue_sample_pair = time.time(), ({'queue': {'slots': [{'nzo_id': 'x'}]}}, {})
+        check(ceiling() == 10, 'a running download must slow previews at once')
+        sab._queue_sample_ts = time.time() - 10
+        check(ceiling() == 10, 'a gap after a download started must stay slow')
+    finally:
+        S.DOWNLOAD_MANAGER = real
+
+
+@test
+def d7_group_counters_use_one_trip_and_survive_a_missing_group():
+    provider = fx.FakeProvider(delay=0.02)
+    client = fx.Client(S, provider)
+    names = [f'alt.count{n}' for n in range(20)]
+    status, reply = client.post('/api/groups/status', {'provider_id': 'p', 'groups': names})
+    check(status == 200 and [g['name'] for g in reply['groups']] == names, reply)
+    check(reply['groups'][0]['high'] == provider.high)
+    connects = provider.log.count('CONNECT')
+    check(client.post('/api/groups/status', {'provider_id': 'p', 'groups': names})[0] == 200)
+    check(provider.log.count('CONNECT') == connects, 'opened another connection')
+    odd = client.post('/api/groups/status', {'provider_id': 'p', 'groups': ['alt.a' + chr(13) + chr(10) + 'QUIT', 'alt.b c', 'alt.ok']})[1]
+    check([g['name'] for g in odd['groups']] == ['alt.ok'], odd)
+    provider.missing_groups = {'alt.count0', 'alt.count5'}
+    status, reply = client.post('/api/groups/status', {'provider_id': 'p', 'groups': names})
+    check(status == 200 and len(reply['groups']) == 18, len(reply['groups']))
+    provider.missing_groups = set()
+    # A dropped connection is replaced once, without an error.
+    provider.drop_all()
+    status, reply = client.post('/api/groups/status', {'provider_id': 'p', 'groups': names})
+    check(status == 200 and len(reply['groups']) == 20, reply)
+    # A provider that keeps failing is not asked 20 times.
+    provider.drop_all()
+    provider.drop_next = 50
+    before = provider.log.count('CONNECT')
+    status, reply = client.post('/api/groups/status', {'provider_id': 'p', 'groups': names})
+    check(status == 503 and provider.log.count('CONNECT') - before <= 2, (status, provider.log.count('CONNECT') - before))
+    provider.drop_next = 0
+    # A page still opens the right group afterwards.
+    check(client.page(1)[0] == 200)
+
+
+@test
+def d7_accented_subjects_are_readable():
+    row = lambda text: b'7\t' + text + b'\tJos\xe9 <p@x>\tTue, 01 Dec 2026 12:00:00 +0000\t<a@b>\t\t100\t1'
+    read = lambda text: S.parse_overview([row(text)])[0]
+    check(read(b'M\xfcnchen \x96 "a.jpg" yEnc (1/1)')['subject'] == 'M\u00fcnchen \u2013 "a.jpg" yEnc (1/1)')
+    check(read('M\u00fcnchen \u65e5\u672c'.encode())['subject'] == 'M\u00fcnchen \u65e5\u672c')
+    check(read(b'plain')['from'].startswith('Jos\u00e9'))
+    check(read(b'odd \x81\x8d byte')['article'] == 7)
+
+
+@test
+def d7_changing_a_provider_forgets_its_missing_commands():
+    S._OVER_UNSUPPORTED[('h', 1)] = time.monotonic()
+    record = fx.FakeProvider().record(id='forget')
+    S.save_providers([*S.get_providers(), record])
+    check(not S._OVER_UNSUPPORTED)
+
+
+@test
+def s1_page_cache_is_limited_by_size():
+    post = lambda parts: {'article': 1, 'segments': [{'part': n} for n in range(parts)]}
+    with S.ARTICLE_PAGE_CACHE_LOCK:
+        kept = dict(S.ARTICLE_PAGE_CACHE)
+        S.ARTICLE_PAGE_CACHE.clear()
+        try:
+            budget = S._article_page_cache_byte_budget()
+            check(64 * 1024**2 <= budget <= 400 * 1024**2, budget)
+            # 100-part posts are few in number but large in memory.
+            for n in range(200):
+                S.ARTICLE_PAGE_CACHE[('big', n)] = {'cached_at': n, 'payload': {'articles': [post(2000)] * 20}}
+                S._trim_article_page_cache_locked()
+            total = sum(S._article_page_bytes(e) for e in S.ARTICLE_PAGE_CACHE.values())
+            check(total <= budget, f'{total} over {budget}')
+            check(('big', 199) in S.ARTICLE_PAGE_CACHE and ('big', 0) not in S.ARTICLE_PAGE_CACHE, 'newest must stay')
+            S.ARTICLE_PAGE_CACHE.clear()
+            S.ARTICLE_PAGE_CACHE[('huge', 1)] = {'cached_at': 1, 'payload': {'articles': [post(2_000_000)]}}
+            S._trim_article_page_cache_locked()
+            check(len(S.ARTICLE_PAGE_CACHE) == 1, 'the page being shown must stay')
+        finally:
+            S.ARTICLE_PAGE_CACHE.clear()
+            S.ARTICLE_PAGE_CACHE.update(kept)
+
+
+def part_body(target):
+    return fx.yenc(b'x' * 20000, 'photo.jpg', part=1, total=1)
+
+
+def use_everything(client, provider, record, seconds=0, only=''):
+    """Run every browsing feature at once. Returns {feature: [problem, ...]}."""
+    problems = {}
+    lock = threading.Lock()
+
+    def job(name, func, times):
+        def run():
+            for _ in range(times):
+                try:
+                    detail = func()
+                except Exception as exc:
+                    detail = f'{type(exc).__name__}: {exc}'
+                if detail:
+                    with lock:
+                        problems.setdefault(name, []).append(str(detail)[:160])
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread
+
+    counter = iter(range(1, 10**6))
+
+    def page():
+        status, data = client.page(next(counter), limit=100)
+        return '' if status == 200 else data
+
+    def thumb():
+        number = next(counter)
+        segments = [{'article': number * 100 + n, 'message_id': f'<t{number}.{n}@x>', 'part': n, 'bytes': 20000} for n in range(1, 7)]
+        path = ROOT / f'thumb-{number}.bin'
+        for _ in range(4):  # the page asks again when the account is busy
+            try:
+                S.run_preview_task(S._assemble_segments, record, client.group, segments, path, None, None, None, 3, provider=record)
+                return ''
+            except TimeoutError as exc:
+                last = exc
+        return last
+
+    def names():
+        number = next(counter)
+        items = [{'client_key': f'k{number}.{n}', 'article': number * 10 + n, 'message_id': f'<n{number}.{n}@x>', 'subject': 'abc', 'bytes': 700000,
+                  'segments': [{'article': number * 10 + n, 'message_id': f'<n{number}.{n}@x>', 'part': 1, 'bytes': 700000}]} for n in range(4)]
+        status, data = client.post('/api/articles/resolve-names', {'provider_id': 'p', 'group': client.group, 'items': items})
+        return '' if status == 200 and all(r.get('resolved') for r in data['results']) else data
+
+    def unknown():
+        number = next(counter)
+        S.inspect_unknown_article('p', client.group, {'article': number, 'message_id': f'<u{number}@x>', 'subject': 'abc', 'bytes': 20000,
+                                                      'segments': [{'article': number, 'message_id': f'<u{number}@x>', 'part': 1, 'bytes': 20000}]})
+
+    def status():
+        code, data = client.post('/api/groups/status', {'provider_id': 'p', 'groups': ['alt.a', 'alt.b']})
+        return '' if code == 200 else data
+
+    def search():
+        code, data = client.post('/api/group-search/start', {'provider_id': 'p', 'group': client.group, 'query': 'IMG_0000', 'filters': {}})
+        job_id = data['search']['id']
+        end = time.time() + 60
+        while time.time() < end:
+            state = client.post('/api/group-search/status', {'id': job_id})[1]['search']
+            if state['status'] not in ('queued', 'scanning'):
+                return '' if state['status'] == 'completed' else state
+            time.sleep(0.1)
+        client.post('/api/group-search/cancel', {'id': job_id})
+        return 'search never finished'
+
+    threads = [job('page', page, 6), job('page', page, 6), job('names', names, 2), job('unknown', unknown, 4),
+               job('status', status, 4), job('search', search, 1)] + [job('thumb', thumb, 3) for _ in range(6)]
+    for thread in threads:
+        thread.join(90)
+    if any(thread.is_alive() for thread in threads):
+        problems['hang'] = ['something never finished']
+    return problems
+
+
+def settle(record):
+    """All slots come back once idle connections close."""
+    end = time.time() + 15
+    while time.time() < end and S.CONNECTION_BUDGET.in_use(record):
+        time.sleep(0.1)
+    check(not S.CONNECTION_BUDGET.in_use(record), f'{S.CONNECTION_BUDGET.in_use(record)} connections never gave their place back')
+    check(not S.CONNECTION_BUDGET._waiting, S.CONNECTION_BUDGET._waiting)
+
+
+@contextlib.contextmanager
+def connection_limit(limit):
+    """Set an account's limit directly. Otherwise the test server counts as downloading, which lowers it."""
+    real = S._AccountCapacityLimiter._ceiling
+    S._AccountCapacityLimiter._ceiling = staticmethod(lambda provider: limit or provider['connections'])
+    try:
+        yield
+    finally:
+        S._AccountCapacityLimiter._ceiling = staticmethod(real)
+
+
+@contextlib.contextmanager
+def count_sockets(port):
+    """Count NewzDeck's own open sockets. A provider notices a broken one a little late."""
+    real, opened, most = S.socket.create_connection, [], [0]
+
+    def connect(address, *args, **kwargs):
+        sock = real(address, *args, **kwargs)
+        if address[1] != port:
+            return sock
+        opened.append(sock)
+        most[0] = max(most[0], sum(1 for item in opened if item.fileno() != -1))
+        return sock
+    S.socket.create_connection = connect
+    try:
+        yield most
+    finally:
+        S.socket.create_connection = real
+
+
+def budget_run(limit=0, **changes):
+    provider = fx.FakeProvider(delay=0.01, high=30_000, body=part_body)
+    client = fx.Client(S, provider, **changes)
+    record = S.get_providers()[0]
+    started = time.perf_counter()
+    with connection_limit(limit):
+        problems = use_everything(client, provider, record)
+    return provider, record, problems, time.perf_counter() - started
+
+
+@test
+def h1_three_connections_are_never_exceeded():
+    provider, record, problems, seconds = budget_run(connections=3, username='three')
+    check(not problems, problems)
+    check(provider.peak == 3 and not provider.refused, f'{provider.peak} connections were open at once')
+    settle(record)
+
+
+@test
+def h1_two_connections_still_work():
+    provider, record, problems, seconds = budget_run(connections=2, username='two')
+    check(not problems, problems)
+    check(provider.peak == 2, provider.peak)
+    settle(record)
+
+
+@test
+def h1_one_connection_still_works():
+    provider, record, problems, seconds = budget_run(connections=1, username='one')
+    check(not problems, problems)
+    check(provider.peak <= 1, provider.peak)
+    settle(record)
+
+
+@test
+def h1_busy_downloads_leave_room_for_a_page():
+    provider, record, problems, seconds = budget_run(limit=1, connections=3, username='busy')
+    check(not problems and provider.peak <= 1, (provider.peak, problems))
+    settle(record)
+
+
+@test
+def h1_reconnecting_gives_every_place_back():
+    provider = fx.FakeProvider(delay=0.02, high=30_000, body=part_body)
+    client = fx.Client(S, provider, connections=4, username='retire')
+    record = S.get_providers()[0]
+    done = threading.Event()
+
+    def disturb():
+        while not done.wait(0.4):
+            S.BROWSE_HEADER_POOL.retire_provider('p', provider_ids={'p'})
+            S._retire_interactive_previews('p', target_ids={'p'})
+            provider.drop_all()
+    thread = threading.Thread(target=disturb, daemon=True)
+    thread.start()
+    with connection_limit(0), count_sockets(provider.port) as most:
+        problems = use_everything(client, provider, record)
+    done.set()
+    thread.join()
+    check('hang' not in problems, problems)
+    check(2 <= most[0] <= 4, f'{most[0]} sockets were open at once')
+    settle(record)
+    check(client.page(99, limit=100)[0] == 200, 'pages stopped working')
+
+
+@test
+def h1_a_click_waits_less_than_background_work():
+    with connection_limit(0):
+        check_click_order()
+
+
+def check_click_order():
+    provider = fx.FakeProvider(delay=0.0, body=part_body)
+    record = {**provider.record(), 'connections': 2, 'username': 'order'}
+    budget = S.CONNECTION_BUDGET
+    work = budget.slot(record, S.SLOT_WORK)
+    work.take()
+    second = budget.slot(record, S.SLOT_WORK, wait=0.2)
+    try:
+        second.take()
+        check(False, 'background work used the place kept for clicks')
+    except S.ConnectionSlotBusy:
+        pass
+    click = budget.slot(record, S.SLOT_CLICK)
+    click.take()
+    order, search = [], budget.slot(record, S.SLOT_SEARCH)
+    late = budget.slot(record, S.SLOT_WORK)
+    threads = [threading.Thread(target=lambda s=s, n=n: (s.take(), order.append(n)), daemon=True) for s, n in ((search, 'search'), (late, 'work'))]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.1)
+    click.release()
+    work.release()
+    time.sleep(0.3)
+    check(order == ['work'], order)
+    late.release()
+    threads[0].join(2)
+    check(order == ['work', 'search'], order)
+    search.release()
+    check(not budget.in_use(record))
+
+
+@test
+def h1_off_switch():
+    S.CONNECTION_BUDGET_ENABLED = False
+    try:
+        provider, record, problems, seconds = budget_run(connections=20, username='off')
+        check(not problems and not S.CONNECTION_BUDGET.in_use(record), problems)
+    finally:
+        S.CONNECTION_BUDGET_ENABLED = True
+
+
+@test
+def d7_every_way_to_refuse_over_still_loads_pages():
+    for number, reply in enumerate((b'400 Unrecognized command', b'500 What?', b'501 Bad command', b'502 Not allowed', b'503 Not supported')):
+        S._OVER_UNSUPPORTED.clear()
+        provider = fx.FakeProvider(over=False)
+        provider.unknown_reply = reply + b'\r\n'
+        client = fx.Client(S, provider, username=f'over{number}')
+        status, data = client.page(1, limit=100)
+        check(status == 200 and data['articles'], (reply, status, data))
+        check(client.page(2, limit=100)[0] == 200)
+        check(provider.log.count('OVER') == 1, f'{reply}: OVER was sent {provider.log.count("OVER")} times')
+        check(provider.log.count('CONNECT') == 1, f'{reply}: reconnected for nothing')
+
+
+@test
+def d7_a_goodbye_is_not_mistaken_for_a_missing_command():
+    S._OVER_UNSUPPORTED.clear()
+    provider = fx.FakeProvider()
+    with S.browse_client(provider.record(username='bye'), probe_capabilities=False) as connection:
+        connection.group('alt.bye')
+        provider.goodbye = True
+        try:
+            connection.overview(1, 10)
+            check(False, 'the goodbye went unnoticed')
+        except S.NntpConnectionLost:
+            pass
+    check(not S._OVER_UNSUPPORTED, 'remembered a passing goodbye as a missing command')
+
+
+@test
+def d7_archive_checks_work_without_over():
+    def row(number):
+        return fx.header_row(number, '"a.part1.rar" yEnc (1/9)', size=700000)
+    for over, reply in ((True, b''), (False, b'400 Unrecognized command\r\n')):
+        S._OVER_UNSUPPORTED.clear()
+        provider = fx.FakeProvider(over=over, row=row, body=lambda target: [b'=ybegin part=1 total=9 line=128 size=6000000 name=a.part1.rar',
+                                                                            b'=ypart begin=1 end=700000'] + [b'x' * 128] * 5400)
+        provider.unknown_reply = reply
+        with S.browse_client(provider.record(username=f'arc{over}'), probe_capabilities=False) as connection:
+            connection.group('alt.arc')
+            data = connection.archive_header_sample(5, f'<{5:024x}@n.invalid>', lambda: None)
+        check(len(data) > 10000, (over, len(data), provider.log))
+
+
+@test
+def s4_a_drop_while_loading_a_photo_is_not_a_missing_photo():
+    provider = fx.FakeProvider(body=part_body)
+    fx.Client(S, provider, username='lost')
+    record = S.get_providers()[0]
+
+    def fetch(name):
+        parts = [{'article': 5, 'message_id': '<lost@x>', 'part': 1, 'bytes': 20000}]
+        return S.run_preview_task(S._assemble_segments, record, 'alt.lost', parts, ROOT / name, provider=record)
+    fetch('lost-0.bin')
+    for number in range(1, 3):  # the warm connection dies while idle, then while asking
+        if number == 1:
+            provider.drop_all()
+        else:
+            provider.drop_next = 1
+        check(fetch(f'lost-{number}.bin')[0] == 20000)
+    provider.body = lambda target: None
+    try:
+        fetch('lost-3.bin')
+        check(False, 'a missing article was not reported')
+    except S.NntpError as exc:
+        check(S.classify_nntp_failure(exc)['code'] == 'article_missing', exc)
+
+
+def left_behind(job, times=20):
+    """Count objects that only Python's rare full clean-up can free."""
+    import gc
+    job()
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(times):
+            job()
+        return gc.collect()
+    finally:
+        gc.enable()
+
+
+@test
+def s7_repeated_work_leaves_nothing_behind():
+    check(left_behind(S._physical_memory_bytes) < 20, 'reading the PC memory size')
+    check(left_behind(S._process_memory_bytes) < 20, 'reading NewzDeck memory use')
+    import ctypes
+    before = len(ctypes._pointer_type_cache)
+    for _ in range(20):
+        S._process_memory_bytes()
+    check(len(ctypes._pointer_type_cache) == before, 'memory readings are kept forever')
+    provider = fx.FakeProvider(body=part_body)
+    fx.Client(S, provider, username='behind')
+    record = S.get_providers()[0]
+    real, S.PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS = S.PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS, 0.02
+
+    def fetch():
+        parts = [{'article': 5, 'message_id': '<behind@x>', 'part': 1, 'bytes': 20000}]
+        S.run_preview_task(S._assemble_segments, record, 'alt.behind', parts, ROOT / 'behind.bin', provider=record)
+        time.sleep(0.15)
+    try:
+        count = left_behind(fetch, 10)
+        check(count < 100, f'{count} objects after 10 closed thumbnail connections')
+    finally:
+        S.PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS = real
+
+
+@test
+def s5_temporary_previews_have_a_count_limit():
+    real, S.PREVIEW_CACHE_MAX_FILES = S.PREVIEW_CACHE_MAX_FILES, 50
+    try:
+        files = [preview_file(f'{n:024x}.jpg', 10, 3600 + 60 * (80 - n)) for n in range(80)]
+        with S._preview_lock:
+            S._preview_tokens.update({f.stem: {'path': str(f), 'created': time.time() - 4000} for f in files})
+        S.cleanup_preview_cache(force=True)
+        left = [f for f in files if f.exists()]
+        check(20 <= len(left) <= 50 and files[-1] in left and files[0] not in left, len(left))
+        check(not [f for f in files if not f.exists() and f.stem in S._preview_tokens], 'kept records of removed files')
+    finally:
+        S.PREVIEW_CACHE_MAX_FILES = real
+
+
+@test
+def t3_a_busy_temporary_file_does_not_lose_the_thumbnail():
+    photo = fx.yenc(fx.seeded_bytes(20000))
+    client = fx.Client(S, fx.FakeProvider(body=lambda target: photo), username='busy')
+    request = lambda name: {'provider_id': 'p', 'group': 'alt.busy', 'content_filter': 'images',
+                            'segments': [{'article': None, 'message_id': f'<{name}@x>', 'part': 1, 'bytes': 20000}],
+                            'media': {'kind': 'image', 'filename': f'{name}.jpg', 'extension': 'jpg'}}
+    real, fails = S.Path.unlink, []
+    def unlink(path, *args, **kwargs):
+        if path.name.startswith('.thumbsrc-') and path.suffix == '.jpg' and path.exists():  # Windows still holds it
+            fails.append(path.name)
+            raise PermissionError(32, 'The process cannot access the file because it is being used by another process')
+        return real(path, *args, **kwargs)
+    maker = S.create_native_thumbnail
+    S.create_native_thumbnail = lambda source, token, cancel=None: {'thumbnail_token': token, 'thumbnail_url': f'/thumb/{token}', 'cached': True}
+    S.Path.unlink = unlink
+    try:
+        status, data = client.post('/api/thumbnail/image', request('busy1'))
+        second = client.post('/api/thumbnail/image', request('busy2'))
+    finally:
+        S.Path.unlink, S.create_native_thumbnail = real, maker
+    check(second[0] == 200 and second[1].get('thumbnail_url'), second)
+    check(fails and status == 200 and data.get('error_code') is None, (status, data))
+    names = {path.name for path in S.CACHE_DIR.glob('.thumbsrc-*')}
+    check(len(names) == len(set(fails)), 'each try must use its own temporary file')
+    for name in names:
+        (S.CACHE_DIR / name).unlink()
+
+
+@test
+def t3_only_a_real_430_means_missing():
+    info = S.preview_error_info
+    check(info(OSError('[WinError 32] file in use: preview-cache/.thumbsrc-a5b089ed562684148e430a98.jpg'))['error_code'] != 'article_missing')
+    check(info(OSError('could not open part 4230 of 9000'))['error_code'] != 'article_missing')
+    for text in ('430 No such article', 'BODY failed: 430 no article with that message-id', '423 No article with that number', 'Article unavailable'):
+        check(info(S.NntpError(text))['error_code'] == 'article_missing', text)
+
+
+@test
+def t3_a_leftover_temporary_file_is_removed_later():
+    # A temporary photo file Windows still held is left behind. It must go with the old previews.
+    old = S.CACHE_DIR / '.thumbsrc-leftover-0000.jpg'
+    old.write_bytes(b'x')
+    day_ago = time.time() - 86400
+    os.utime(old, (day_ago, day_ago))
+    S.cleanup_preview_cache(force=True)
+    check(not old.exists(), 'the leftover file is still there')
+
+
+def main():
+    wanted = sys.argv[1] if len(sys.argv) > 1 else ''
+    failed = 0
+    for item in TESTS:
+        if wanted not in item.__name__:
+            continue
+        started = time.perf_counter()
+        try:
+            item()
+            print(f'PASS {item.__name__} ({(time.perf_counter() - started) * 1000:.0f} ms)', flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f'FAIL {item.__name__}: {type(exc).__name__}: {exc}', flush=True)
+    fx.finish(ROOT, 1 if failed else 0)
+
+
+main()

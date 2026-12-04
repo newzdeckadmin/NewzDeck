@@ -44,7 +44,7 @@ class FakeNntp:
 namespace = {
     '__name__': 'newzdeck_v3723_test', 'Any': Any, 'Path': Path, 're': re, 'json': json,
     'hashlib': hashlib, 'mimetypes': mimetypes, 'time': time, 'io': io, 'os': os, 'zlib': zlib,
-    'NntpClient': FakeNntp, 'UNKNOWN_FRAGMENT_MAX': 4*1024*1024,
+    'NntpClient': FakeNntp, 'browse_client': lambda provider, cls=FakeNntp, **options: cls(provider['host']), 'UNKNOWN_FRAGMENT_MAX': 4*1024*1024,
     'provider_by_id': lambda provider: {'id': provider, 'host': 'offline.invalid', 'port': 119,
                                        'ssl': False, 'username': '', 'password_protected': ''},
     'unprotect_secret': lambda secret: secret, 'NAME_RESOLUTION_SOCKET_TIMEOUT': 2,
@@ -109,6 +109,7 @@ def decode_fake(client, segment, stage, **kwargs):
     stage.write(content)
     return len(content), {'encoding':'yenc','saw_end':True,'pcrc32':f'{zlib.crc32(content)&0xffffffff:08x}'}
 namespace['retrieve_segment_into_file'] = decode_fake
+namespace['PORTABLE'] = None
 with tempfile.TemporaryDirectory(prefix='newzdeck-v3723-test-') as td:
     namespace['DOWNLOAD_DIR'] = Path(td)
     save = namespace['save_unknown_fragment']

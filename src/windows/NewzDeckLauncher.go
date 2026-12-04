@@ -8,6 +8,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -33,9 +34,15 @@ type healthReply struct {
 	ServiceMode          bool     `json:"service_mode"`
 	DesktopHeartbeatSeen bool     `json:"desktop_heartbeat_seen"`
 	DesktopHeartbeatAge  *float64 `json:"desktop_heartbeat_age_seconds"`
+	Portable             bool     `json:"portable"`
+	PackageID            string   `json:"package_id"`
+	Generation           string   `json:"runtime_generation"`
 }
 
-var httpClient = &http.Client{Timeout: 750 * time.Millisecond}
+var httpClient = &http.Client{
+	Timeout:       750 * time.Millisecond,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+}
 var kernel32 = syscall.NewLazyDLL("kernel32.dll")
 var procCreateMutexW = kernel32.NewProc("CreateMutexW")
 var procCloseHandle = kernel32.NewProc("CloseHandle")
@@ -214,7 +221,9 @@ func taskbarBrowserWindows() map[uintptr]bool {
 			return 1
 		}
 		class := taskbarWindowClass(hwnd)
-		if !strings.HasPrefix(class, "Chrome_WidgetWin_") {
+		isChromium := strings.HasPrefix(class, "Chrome_WidgetWin_")
+		isFirefox := class == "MozillaWindowClass"
+		if !isChromium && !isFirefox {
 			return 1
 		}
 		var pid uint32
@@ -223,7 +232,7 @@ func taskbarBrowserWindows() map[uintptr]bool {
 			return 1
 		}
 		image := strings.ToLower(filepath.Base(taskbarProcessImage(pid)))
-		if image == "msedge.exe" || image == "chrome.exe" {
+		if (isChromium && (image == "msedge.exe" || image == "chrome.exe")) || (isFirefox && image == "firefox.exe") {
 			found[hwnd] = true
 		}
 		return 1
@@ -232,13 +241,45 @@ func taskbarBrowserWindows() map[uintptr]bool {
 	return found
 }
 
-func isNewzDeckBrowserTitle(title string) bool {
+func isNewzDeckBrowserTitleForEdition(title string, isPortable bool) bool {
 	low := strings.ToLower(strings.TrimSpace(title))
+	for _, suffix := range []string{
+		" — mozilla firefox (private browsing)",
+		" - mozilla firefox (private browsing)",
+		" — mozilla firefox",
+		" - mozilla firefox",
+		" (private browsing)",
+		" - google chrome",
+		" - microsoft edge",
+		" - inprivate",
+		" - incognito",
+	} {
+		low = strings.TrimSuffix(low, suffix)
+	}
+	low = strings.TrimSpace(low)
+	if isPortable {
+		return low == "newzdeck portable" ||
+			strings.HasPrefix(low, "newzdeck portable -") ||
+			strings.HasPrefix(low, "newzdeck portable —") ||
+			strings.HasPrefix(low, "newzdeck portable v") ||
+			strings.HasSuffix(low, " - newzdeck portable") ||
+			strings.HasSuffix(low, " | newzdeck portable") ||
+			strings.HasSuffix(low, " — newzdeck portable")
+	}
+	if strings.Contains(low, "newzdeck portable") {
+		return false
+	}
 	return low == "newzdeck" ||
 		strings.HasPrefix(low, "newzdeck -") ||
+		strings.HasPrefix(low, "newzdeck —") ||
 		strings.HasPrefix(low, "newzdeck v") ||
 		strings.HasSuffix(low, " - newzdeck") ||
-		strings.HasSuffix(low, " | newzdeck")
+		strings.HasSuffix(low, " | newzdeck") ||
+		strings.HasSuffix(low, " — newzdeck")
+}
+
+func isNewzDeckBrowserTitle(title string) bool {
+	return isNewzDeckBrowserTitleForEdition(title, portable != nil)
 }
 
 func closeNewzDeckBrowserWindows(start time.Time) int {
@@ -287,13 +328,19 @@ func taskbarApplyWindowIdentity(hwnd uintptr) error {
 	exe := filepath.Join(appDir(), "NewzDeck.exe")
 	icon := filepath.Join(appDir(), "NewzDeck.ico") + ",0"
 	relaunch := `"` + exe + `"`
-	if err := taskbarSetStoreString(store, &taskbarPkeyAppID, "NewzDeck.Desktop"); err != nil {
+	appID := "NewzDeck.Desktop"
+	appName := "NewzDeck"
+	if portable != nil {
+		appID = "NewzDeck.Portable"
+		appName = "NewzDeck Portable"
+	}
+	if err := taskbarSetStoreString(store, &taskbarPkeyAppID, appID); err != nil {
 		return fmt.Errorf("AppID: %w", err)
 	}
 	if err := taskbarSetStoreString(store, &taskbarPkeyRelaunchCommand, relaunch); err != nil {
 		return fmt.Errorf("RelaunchCommand: %w", err)
 	}
-	if err := taskbarSetStoreString(store, &taskbarPkeyRelaunchName, "NewzDeck"); err != nil {
+	if err := taskbarSetStoreString(store, &taskbarPkeyRelaunchName, appName); err != nil {
 		return fmt.Errorf("RelaunchName: %w", err)
 	}
 	if err := taskbarSetStoreString(store, &taskbarPkeyRelaunchIcon, icon); err != nil {
@@ -330,7 +377,7 @@ func taskbarPatchNewWindow(start time.Time, before map[uintptr]bool) {
 				continue
 			}
 			title := taskbarWindowTitle(hwnd)
-			if !strings.Contains(strings.ToLower(title), "newzdeck") {
+			if !isNewzDeckBrowserTitle(title) {
 				continue
 			}
 			if err := taskbarApplyWindowIdentity(hwnd); err != nil {
@@ -377,6 +424,9 @@ func appDir() string {
 }
 
 func userRoot() string {
+	if portable != nil {
+		return portable.storage
+	}
 	if v := strings.TrimSpace(os.Getenv("NEWZDECK_USER_ROOT")); v != "" {
 		return v
 	}
@@ -397,32 +447,50 @@ func localVersion() string {
 
 func logLine(start time.Time, format string, args ...any) {
 	root := filepath.Join(userRoot(), "data")
+	if portable != nil {
+		root = filepath.Join(portable.storage, "logs")
+	}
 	_ = os.MkdirAll(root, 0755)
-	f, err := os.OpenFile(filepath.Join(root, "launcher-handoff.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	path := filepath.Join(root, "launcher-handoff.log")
+	if portable != nil && validatePortablePath(portable.root, path) != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	if portable != nil {
+		var info syscall.ByHandleFileInformation
+		if syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info) != nil || info.NumberOfLinks > 1 {
+			return
+		}
+	}
 	msg := fmt.Sprintf(format, args...)
 	elapsed := time.Since(start).Round(time.Millisecond)
-    version := localVersion()
-    if version == "" {
-        version = "unknown"
-    }
-    _, _ = fmt.Fprintf(f, "%s [startup-v%s +%s] %s\r\n", time.Now().Format("2006-01-02 15:04:05.000"), version, elapsed, msg)
+	version := localVersion()
+	if version == "" {
+		version = "unknown"
+	}
+	_, _ = fmt.Fprintf(f, "%s [startup-v%s +%s] %s\r\n", time.Now().Format("2006-01-02 15:04:05.000"), version, elapsed, msg)
 }
 
 func acquireStartupMutex() (uintptr, bool) {
-	name, _ := syscall.UTF16PtrFromString(`Local\NewzDeck-Desktop-Startup-Handoff`)
+	handle, acquired, err := acquireNamedStartupMutex(`Local\NewzDeck-Desktop-Startup-Handoff`)
+	return handle, acquired || err != nil
+}
+
+func acquireNamedStartupMutex(mutex string) (uintptr, bool, error) {
+	name, _ := syscall.UTF16PtrFromString(mutex)
 	handle, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(name)))
 	if handle == 0 {
-		return 0, true
+		return 0, false, callErr
 	}
 	if errno, ok := callErr.(syscall.Errno); ok && errno == errorAlreadyExists {
 		procCloseHandle.Call(handle)
-		return 0, false
+		return 0, false, nil
 	}
-	return handle, true
+	return handle, true, nil
 }
 
 func closeHandle(h uintptr) {
@@ -519,11 +587,22 @@ func heartbeatActive(h healthReply) bool {
 }
 
 func health(port int) (healthReply, bool) {
+	return healthWithGeneration(port, "")
+}
+
+func healthWithGeneration(port int, generation string) (healthReply, bool) {
 	var h healthReply
 	if port < 1 {
 		return h, false
 	}
-	r, err := httpClient.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health?startup=1", port))
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/api/health?startup=1", port), nil)
+	if err != nil {
+		return h, false
+	}
+	if generation != "" {
+		req.Header.Set("X-NewzDeck-Generation", generation)
+	}
+	r, err := httpClient.Do(req)
 	if err != nil {
 		return h, false
 	}
@@ -531,7 +610,7 @@ func health(port int) (healthReply, bool) {
 	if r.StatusCode != http.StatusOK {
 		return h, false
 	}
-	if err := json.NewDecoder(r.Body).Decode(&h); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&h); err != nil {
 		return h, false
 	}
 	return h, h.OK
@@ -571,7 +650,7 @@ func currentHealth(version string) (int, healthReply, bool) {
 	// 100 ms startup tick.
 	for _, p := range primaryPorts() {
 		h, ok := health(p)
-		if ok && strings.TrimSpace(h.Version) == version {
+		if ok && !h.Portable && strings.TrimSpace(h.Version) == version {
 			return p, h, true
 		}
 	}
@@ -584,7 +663,7 @@ func anyExistingHealth() (int, healthReply, bool) {
 	// the compatibility cleanup path.
 	for _, p := range candidatePorts() {
 		h, ok := health(p)
-		if ok && strings.TrimSpace(h.Version) != "" {
+		if ok && !h.Portable && strings.TrimSpace(h.Version) != "" {
 			return p, h, true
 		}
 	}
@@ -594,6 +673,9 @@ func anyExistingHealth() (int, healthReply, bool) {
 func launchDetached(path string, env []string, args ...string) error {
 	cmd := exec.Command(path, args...)
 	cmd.Dir = appDir()
+	if portable != nil {
+		cmd.Dir = portable.root
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x00000008}
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = nil, nil, nil
 	if env != nil {
@@ -603,6 +685,19 @@ func launchDetached(path string, env []string, args ...string) error {
 }
 
 func runtimePython() string {
+	if portable != nil {
+		for _, dir := range []string{filepath.Join(portable.storage, "runtime"), filepath.Join(portable.root, "runtime")} {
+			for _, name := range []string{"pythonw.exe", "python.exe"} {
+				path := filepath.Join(dir, name)
+				if validatePortablePath(portable.root, path) == nil {
+					if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
+						return path
+					}
+				}
+			}
+		}
+		return ""
+	}
 	candidates := []string{
 		filepath.Join(appDir(), "runtime", "pythonw.exe"),
 		filepath.Join(appDir(), "runtime", "python.exe"),
@@ -655,7 +750,65 @@ func startFastDesktopBackend(python, version string) error {
 	return launchDetached(python, env, server)
 }
 
-func findBrowser() string {
+type desktopBrowserPreferences struct {
+	Browser string `json:"desktop_browser"`
+	Private *bool  `json:"desktop_private_browsing"`
+}
+
+var desktopBrowsers = []struct{ name, exe, label string }{
+	{"edge", "msedge.exe", "Microsoft Edge"},
+	{"chrome", "chrome.exe", "Google Chrome"},
+	{"firefox", "firefox.exe", "Mozilla Firefox"},
+}
+
+type desktopBrowserOption struct {
+	ID        string `json:"id"`
+	Installed bool   `json:"installed"`
+	Regular   bool   `json:"regular"`
+	Private   bool   `json:"private"`
+}
+
+func listDesktopBrowsers() {
+	options := make([]desktopBrowserOption, 0, len(desktopBrowsers))
+	for _, browser := range desktopBrowsers {
+		exe := findBrowserExecutable(browser.exe)
+		options = append(options, desktopBrowserOption{
+			ID: browser.name, Installed: exe != "",
+			Regular: exe != "" && desktopBrowserAllowsMode(exe, false),
+			Private: exe != "" && desktopBrowserAllowsMode(exe, true),
+		})
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(options)
+}
+
+func readDesktopBrowserPreferences(root string, args []string) (name string, private bool) {
+	var saved desktopBrowserPreferences
+	if raw, err := os.ReadFile(filepath.Join(root, "data", "settings.json")); err == nil {
+		if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}), &saved); err != nil {
+			saved = desktopBrowserPreferences{}
+		}
+	}
+	name = saved.Browser
+	private = saved.Private == nil || *saved.Private
+	for _, arg := range args {
+		switch {
+		case strings.HasPrefix(arg, "--browser="):
+			name = strings.TrimPrefix(arg, "--browser=")
+		case arg == "--private-browser":
+			private = true
+		case arg == "--regular-browser":
+			private = false
+		}
+	}
+	for _, browser := range desktopBrowsers {
+		if name == browser.name {
+			return name, private
+		}
+	}
+	return "auto", private
+}
+
+func findBrowserExecutable(preferred string) string {
 	pf := strings.TrimSpace(os.Getenv("ProgramFiles"))
 	pfx86 := strings.TrimSpace(os.Getenv("ProgramFiles(x86)"))
 	local := strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
@@ -665,38 +818,302 @@ func findBrowser() string {
 		filepath.Join(pf, "Google", "Chrome", "Application", "chrome.exe"),
 		filepath.Join(pfx86, "Google", "Chrome", "Application", "chrome.exe"),
 		filepath.Join(local, "Google", "Chrome", "Application", "chrome.exe"),
+		filepath.Join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+		filepath.Join(pf, "Mozilla Firefox", "firefox.exe"),
+		filepath.Join(pfx86, "Mozilla Firefox", "firefox.exe"),
+		filepath.Join(local, "Mozilla Firefox", "firefox.exe"),
+		filepath.Join(local, "Programs", "Mozilla Firefox", "firefox.exe"),
 	}
 	for _, p := range candidates {
-		if p == "" {
+		if !filepath.IsAbs(p) || (preferred != "" && filepath.Base(p) != preferred) {
 			continue
 		}
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
 	}
-	for _, name := range []string{"msedge.exe", "chrome.exe"} {
-		if p, err := exec.LookPath(name); err == nil {
-			return p
-		}
+	if p, err := exec.LookPath(preferred); err == nil && filepath.IsAbs(p) {
+		return p
 	}
 	return ""
 }
 
-func openDesktopApp(start time.Time, port int) error {
-	url := fmt.Sprintf("http://127.0.0.1:%d", port)
-	if browser := findBrowser(); browser != "" {
-		before := taskbarBrowserWindows()
-		if err := launchDetached(browser, nil, "--app="+url, "--start-maximized"); err != nil {
+// Match the browser's mandatory Windows privacy settings without changing them.
+func desktopBrowserAllowsMode(path string, private bool) bool {
+	var key, value string
+	switch strings.ToLower(filepath.Base(path)) {
+	case "chrome.exe":
+		key, value = `SOFTWARE\Policies\Google\Chrome`, "IncognitoModeAvailability"
+	case "msedge.exe":
+		key, value = `SOFTWARE\Policies\Microsoft\Edge`, "InPrivateModeAvailability"
+	case "firefox.exe":
+		key, value = `SOFTWARE\Policies\Mozilla\Firefox`, "PrivateBrowsingModeAvailability"
+		policyPath := filepath.Join(filepath.Dir(path), "distribution", "policies.json")
+		if raw, err := os.ReadFile(policyPath); err == nil {
+			var policy struct {
+				Policies struct {
+					Availability *uint32 `json:"PrivateBrowsingModeAvailability"`
+					Disabled     bool    `json:"DisablePrivateBrowsing"`
+				}
+			}
+			if json.Unmarshal(raw, &policy) == nil {
+				mode := policy.Policies.Availability
+				if (mode != nil && (*mode == 1 && private || *mode == 2 && !private)) ||
+					(mode == nil && policy.Policies.Disabled && private) {
+					return false
+				}
+			}
+		}
+	default:
+		return false
+	}
+	subKey, _ := syscall.UTF16PtrFromString(key)
+	for _, hive := range []syscall.Handle{syscall.HKEY_LOCAL_MACHINE, syscall.HKEY_CURRENT_USER} {
+		var handle syscall.Handle
+		err := syscall.RegOpenKeyEx(hive, subKey, 0, syscall.KEY_QUERY_VALUE, &handle)
+		if err == syscall.ERROR_FILE_NOT_FOUND || err == syscall.ERROR_PATH_NOT_FOUND || err == syscall.ERROR_ACCESS_DENIED {
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		mode, present := desktopPolicyDWORD(handle, value)
+		if !present && strings.HasSuffix(key, `\Firefox`) {
+			mode, _ = desktopPolicyDWORD(handle, "DisablePrivateBrowsing")
+		}
+		syscall.RegCloseKey(handle)
+		if mode == 1 && private || mode == 2 && !private {
+			return false
+		}
+	}
+	return true
+}
+
+func desktopPolicyDWORD(handle syscall.Handle, name string) (uint32, bool) {
+	value, _ := syscall.UTF16PtrFromString(name)
+	var data [4]byte
+	var kind uint32
+	size := uint32(len(data))
+	if err := syscall.RegQueryValueEx(handle, value, nil, &kind, &data[0], &size); err != nil || size != 4 || kind != syscall.REG_DWORD {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(data[:]), true
+}
+
+func chooseDesktopBrowser(title, target string) (path string, private bool, err error) {
+	name, private := readDesktopBrowserPreferences(userRoot(), os.Args[1:])
+	requested := "Chrome, Firefox, or Edge"
+	var alternativePath, alternativeName string
+	for _, browser := range desktopBrowsers {
+		exe := findBrowserExecutable(browser.exe)
+		if name == browser.name {
+			requested = browser.label
+		}
+		if exe == "" || !desktopBrowserAllowsMode(exe, private) {
+			continue
+		}
+		if name == "auto" || browser.name == name {
+			return exe, private, nil
+		}
+		if alternativePath == "" {
+			alternativePath, alternativeName = exe, browser.label
+		}
+	}
+	mode := "regular"
+	otherFlag := "--private-browser"
+	if private {
+		mode = "private"
+		otherFlag = "--regular-browser"
+	}
+	if alternativePath != "" {
+		note := fmt.Sprintf("%s is unavailable in %s mode. Open %s in %s in the same mode this time?", requested, mode, target, alternativeName)
+		if messageBox(note, title, mbYesNo|mbIconQuestion) == idYes {
+			return alternativePath, private, nil
+		}
+		return "", private, nil
+	}
+	return "", private, fmt.Errorf("%s is unavailable in %s mode. Install a supported browser, review its browsing policy, or explicitly launch NewzDeck once with %s", requested, mode, otherFlag)
+}
+
+func desktopBrowserArguments(browser, url, profile string, private bool) []string {
+	name := strings.ToLower(filepath.Base(browser))
+	if name == "firefox.exe" {
+		mode := "--new-window"
+		if private {
+			mode = "--private-window"
+		}
+		args := []string{mode, url}
+		if profile != "" {
+			args = append([]string{"--profile", profile, "--no-remote"}, args...)
+		}
+		return args
+	}
+	args := []string{"--start-maximized", "--app=" + url}
+	if private {
+		flag := "--incognito"
+		if name == "msedge.exe" {
+			flag = "--inprivate"
+		}
+		args = append(args, flag)
+	}
+	if profile != "" {
+		args = append(args, "--user-data-dir="+profile, "--disable-sync", "--no-first-run",
+			"--disable-background-mode", "--disable-crash-reporter")
+	}
+	return args
+}
+
+func easynewsBrowserArguments(browser, profile string, private bool) []string {
+	const url = "https://members.easynews.com/"
+	name := strings.ToLower(filepath.Base(browser))
+	if name == "firefox.exe" {
+		mode := "--new-window"
+		if private {
+			mode = "--private-window"
+		}
+		args := []string{mode, url}
+		if profile != "" {
+			args = append([]string{"--profile", profile, "--no-remote"}, args...)
+		}
+		return args
+	}
+	args := []string{"--new-window", url}
+	if private {
+		flag := "--incognito"
+		if name == "msedge.exe" {
+			flag = "--inprivate"
+		}
+		args = append([]string{flag}, args...)
+	}
+	if profile != "" {
+		args = append(args, "--user-data-dir="+profile, "--disable-sync", "--no-first-run", "--disable-background-mode")
+	}
+	return args
+}
+
+func openEasynews() error {
+	browser, private, err := chooseDesktopBrowser("Open Easynews", "Easynews")
+	if err != nil || browser == "" {
+		return err
+	}
+	profile := ""
+	var environment []string
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(browser)), ".exe")
+	easynewsName := name + "-easynews"
+	if private {
+		easynewsName += "-private"
+	}
+	if portable != nil {
+		if err := portable.prepare(); err != nil {
 			return err
 		}
-		taskbarPatchNewWindow(start, before)
-		return nil
+		profile = filepath.Join(portable.storage, "browser-profile", easynewsName)
+		if err := validatePortablePath(portable.root, profile); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(profile, 0700); err != nil {
+			return err
+		}
+		environment = portable.childEnv(map[string]string{})
+	} else if name == "firefox" {
+		profile = filepath.Join(userRoot(), "browser-profile", easynewsName)
+		if err := os.MkdirAll(profile, 0700); err != nil {
+			return err
+		}
 	}
-	rundll := filepath.Join(strings.TrimSpace(os.Getenv("SystemRoot")), "System32", "rundll32.exe")
-	if _, err := os.Stat(rundll); err != nil {
-		rundll = "rundll32.exe"
+	return launchDetached(browser, environment, easynewsBrowserArguments(browser, profile, private)...)
+}
+
+func openDesktopApp(start time.Time, port int) error {
+	return openDesktopBrowserURL(start, fmt.Sprintf("http://127.0.0.1:%d/", port))
+}
+
+func openDesktopBrowserURL(start time.Time, url string) error {
+	title := "NewzDeck"
+	if portable != nil {
+		title = "NewzDeck Portable"
 	}
-	return launchDetached(rundll, nil, "url.dll,FileProtocolHandler", url)
+	browser, private, err := chooseDesktopBrowser(title, title)
+	if err != nil || browser == "" {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("browser selection was cancelled")
+	}
+	if portable != nil {
+		profile, err := portable.prepareBrowserProfile(browser, private)
+		if err != nil {
+			return err
+		}
+		return launchDetached(browser, portable.childEnv(map[string]string{}), desktopBrowserArguments(browser, url, profile, private)...)
+	}
+	profile := ""
+	if strings.EqualFold(filepath.Base(browser), "firefox.exe") {
+		profile = filepath.Join(userRoot(), "browser-profile", firefoxProfileName(private))
+		if err := prepareFirefoxProfile(profile); err != nil {
+			return err
+		}
+	}
+	before := taskbarBrowserWindows()
+	if err := launchDetached(browser, nil, desktopBrowserArguments(browser, url, profile, private)...); err != nil {
+		return err
+	}
+	taskbarPatchNewWindow(start, before)
+	return nil
+}
+
+func browserHandoffRequest(baseURL, token, action string) bool {
+	body, _ := json.Marshal(map[string]string{"token": token})
+	response, err := httpClient.Post(baseURL+"api/app/browser-window/"+action, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	var result struct {
+		Accepted bool `json:"accepted"`
+	}
+	return response.StatusCode == 200 && json.NewDecoder(io.LimitReader(response.Body, 2048)).Decode(&result) == nil && result.Accepted
+}
+
+func handleBrowserHandoff(start time.Time) bool {
+	var token string
+	var port int
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "--replace-window=") {
+			token = strings.TrimPrefix(arg, "--replace-window=")
+		}
+		if strings.HasPrefix(arg, "--backend-port=") {
+			port, _ = strconv.Atoi(strings.TrimPrefix(arg, "--backend-port="))
+		}
+	}
+	if token == "" {
+		return false
+	}
+	if len(token) != 64 || strings.Trim(token, "0123456789abcdef") != "" || port < 1 || port > 65535 {
+		return true
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	if !browserHandoffRequest(baseURL, token, "claim") {
+		return true
+	}
+	if opened, err := detectPortable(); err == nil {
+		if opened != nil {
+			rec := opened.portRecord()
+			_, ownsPort := opened.ownHealth(rec)
+			if !ownsPort || rec.Port != port || opened.prepare() != nil {
+				browserHandoffRequest(baseURL, token, "failed")
+				return true
+			}
+			portable = opened
+		}
+	} else {
+		browserHandoffRequest(baseURL, token, "failed")
+		return true
+	}
+	if err := openDesktopBrowserURL(start, baseURL+"#newzdeck-window="+token); err != nil {
+		browserHandoffRequest(baseURL, token, "failed")
+	}
+	return true
 }
 
 func waitCurrentBackend(version string, deadline time.Time) (int, healthReply, bool) {
@@ -820,9 +1237,17 @@ func provisionRuntime(start time.Time) error {
 	}
 	target := filepath.Join(appDir(), "runtime")
 	tmp := filepath.Join(appDir(), fmt.Sprintf("runtime.new-%d", os.Getpid()))
-	_ = os.RemoveAll(tmp)
-	if err := os.MkdirAll(tmp, 0755); err != nil {
-		return err
+	if portable != nil {
+		target = filepath.Join(portable.storage, "runtime")
+		tmp, err = os.MkdirTemp(portable.temp, "runtime-new-")
+		if err != nil {
+			return err
+		}
+	} else {
+		_ = os.RemoveAll(tmp)
+		if err := os.MkdirAll(tmp, 0755); err != nil {
+			return err
+		}
 	}
 	if err := unzipRuntime(data, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
@@ -854,8 +1279,355 @@ func fatal(start time.Time, format string, args ...any) {
 	messageBox(msg, "NewzDeck", mbOK|mbIconError)
 }
 
+const portableMarker = "NewzDeck.portable"
+
+type portablePaths struct {
+	root, storage, temp, id string
+}
+
+type portablePortRecord struct {
+	Port       int    `json:"port"`
+	PackageID  string `json:"package_id"`
+	Generation string `json:"runtime_generation"`
+}
+
+var portable *portablePaths
+
+func detectPortable() (*portablePaths, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("could not locate the NewzDeck launcher: %w", err)
+	}
+	root, err := filepath.EvalSymlinks(filepath.Dir(exe))
+	if err != nil {
+		return nil, fmt.Errorf("could not resolve the NewzDeck folder: %w", err)
+	}
+	marker := filepath.Join(root, portableMarker)
+	st, err := os.Lstat(marker)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Size() > 128 {
+		return nil, fmt.Errorf("invalid NewzDeck portable marker at %s", marker)
+	}
+	if err := validatePortablePath(root, marker); err != nil {
+		return nil, err
+	}
+	if data, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(data)) != "NewzDeck Portable 1" {
+		return nil, fmt.Errorf("invalid NewzDeck portable marker at %s", marker)
+	}
+	directory, err := os.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	defer directory.Close()
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(directory.Fd()), &info); err != nil {
+		return nil, err
+	}
+	identity := fmt.Sprintf("%s:%x:%x:%x", strings.ToLower(root), info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow)
+	storage := filepath.Join(root, "storage")
+	return &portablePaths{root, storage, filepath.Join(storage, "temp"), fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))}, nil
+}
+
+func validatePortablePath(root, path string) error {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, `..\`) {
+		return fmt.Errorf("portable path escapes the package: %s", path)
+	}
+	for p := path; !strings.EqualFold(p, root); p = filepath.Dir(p) {
+		wide, err := syscall.UTF16PtrFromString(p)
+		if err != nil {
+			return err
+		}
+		attrs, err := syscall.GetFileAttributes(wide)
+		if err == nil && attrs&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("portable path uses a link or reparse point: %s", p)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("could not inspect portable path %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+func (p *portablePaths) prepare() error {
+	for _, name := range []string{"", "temp", "logs", "browser-profile"} {
+		dir := filepath.Join(p.storage, name)
+		if err := validatePortablePath(p.root, dir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(dir, ".write-test-")
+		if err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Remove(f.Name()); err != nil {
+			return err
+		}
+	}
+	return filepath.WalkDir(p.storage, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeType != 0 && !entry.IsDir() {
+			return fmt.Errorf("portable storage contains a link or special file: %s", path)
+		}
+		profile := filepath.Join(p.storage, "browser-profile")
+		if rel, err := filepath.Rel(profile, path); err == nil && !entry.IsDir() && rel != ".." && !strings.HasPrefix(rel, `..\`) {
+			wide, err := syscall.UTF16PtrFromString(path)
+			if err != nil {
+				return err
+			}
+			handle, err := syscall.CreateFile(wide, 0, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+				nil, syscall.OPEN_EXISTING, syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+			if os.IsNotExist(err) {
+				return nil // Chromium can remove temporary files during a reattach.
+			}
+			if err != nil {
+				return fmt.Errorf("could not inspect portable browser file %s: %w", path, err)
+			}
+			var info syscall.ByHandleFileInformation
+			err = syscall.GetFileInformationByHandle(handle, &info)
+			syscall.CloseHandle(handle)
+			if err != nil {
+				return fmt.Errorf("could not inspect portable browser file %s: %w", path, err)
+			}
+			if info.NumberOfLinks > 1 || info.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				return fmt.Errorf("portable browser profile contains a linked file: %s", path)
+			}
+		}
+		return nil
+	})
+}
+
+func (p *portablePaths) portRecord() portablePortRecord {
+	var rec portablePortRecord
+	b, err := os.ReadFile(filepath.Join(p.storage, "desktop-port.json"))
+	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Port < 1024 || rec.Port > 65535 {
+		return portablePortRecord{}
+	}
+	return rec
+}
+
+func (p *portablePaths) ownHealth(rec portablePortRecord) (healthReply, bool) {
+	if p.id != rec.PackageID || len(rec.Generation) != 64 {
+		return healthReply{}, false
+	}
+	h, ok := healthWithGeneration(rec.Port, rec.Generation)
+	return h, ok && h.Portable && h.DesktopMode && !h.ServiceMode && h.PackageID == p.id && h.Generation == rec.Generation
+}
+
+func (p *portablePaths) childEnv(values map[string]string) []string {
+	for _, key := range []string{"TEMP", "TMP", "TMPDIR"} {
+		values[key] = p.temp
+	}
+	return withEnv(os.Environ(), values)
+}
+
+func preparePortableProfile(profile string) error {
+	directory := filepath.Join(profile, "Default")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return err
+	}
+	prefs := filepath.Join(directory, "Preferences")
+	file, err := os.OpenFile(prefs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if os.IsExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, writeErr := io.WriteString(file, `{"credentials_enable_service":false,"credentials_enable_autosignin":false,"profile":{"password_manager_enabled":false}}`)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		_ = os.Remove(prefs)
+		return fmt.Errorf("could not initialize portable browser preferences: %v / %v", writeErr, closeErr)
+	}
+	return nil
+}
+
+func firefoxProfileName(private bool) string {
+	if private {
+		return "firefox-private"
+	}
+	return "firefox"
+}
+
+func prepareFirefoxProfile(profile string) error {
+	chrome := filepath.Join(profile, "chrome")
+	if err := os.MkdirAll(chrome, 0700); err != nil {
+		return err
+	}
+	// Firefox app windows are regular-only. In these NewzDeck-owned profiles,
+	// retain the Windows caption and remove the Firefox toolbars in both modes.
+	prefs := `user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("signon.rememberSignons", false);
+user_pref("browser.tabs.inTitlebar", 0);
+user_pref("browser.tabs.drawInTitlebar", false);
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+`
+	if err := os.WriteFile(filepath.Join(profile, "user.js"), []byte(prefs), 0600); err != nil {
+		return err
+	}
+	const stylesheet = `@-moz-document url("chrome://browser/content/browser.xhtml") {
+  #navigator-toolbox, #sidebar-main, #sidebar-box, #sidebar-splitter {
+    display: none !important;
+  }
+}
+`
+	return os.WriteFile(filepath.Join(chrome, "userChrome.css"), []byte(stylesheet), 0600)
+}
+
+func (p *portablePaths) prepareBrowserProfile(browser string, private bool) (string, error) {
+	name := strings.ToLower(filepath.Base(browser))
+	profileName := strings.TrimSuffix(name, ".exe")
+	if name == "firefox.exe" {
+		// Firefox holds a profile lock. An independent private profile lets the
+		// replacement window start while the regular window is still open.
+		profileName = firefoxProfileName(private)
+	}
+	profile := filepath.Join(p.storage, "browser-profile", profileName)
+	if err := validatePortablePath(p.root, profile); err != nil {
+		return "", err
+	}
+	var err error
+	if name == "firefox.exe" {
+		err = prepareFirefoxProfile(profile)
+	} else {
+		err = preparePortableProfile(profile)
+	}
+	return profile, err
+}
+
+func runPortable(start time.Time, p *portablePaths) error {
+	mutex, acquired, err := acquireNamedStartupMutex(`Local\NewzDeck-Portable-` + p.id)
+	if err != nil {
+		return fmt.Errorf("could not coordinate startup for this portable folder: %w", err)
+	}
+	if !acquired {
+		return nil
+	}
+	defer closeHandle(mutex)
+	if err := p.prepare(); err != nil {
+		return fmt.Errorf("NewzDeck cannot use portable storage at %s: %w", p.storage, err)
+	}
+	portable = p
+	version := localVersion()
+	if version == "" {
+		return fmt.Errorf("NewzDeck Portable could not read version.txt. Extract the complete ZIP and try again")
+	}
+	browser, private, err := chooseDesktopBrowser("NewzDeck Portable", "NewzDeck Portable")
+	if err != nil || browser == "" {
+		return err
+	}
+	profile, err := p.prepareBrowserProfile(browser, private)
+	if err != nil {
+		return fmt.Errorf("could not prepare a portable browser profile: %w", err)
+	}
+	rec := p.portRecord()
+	if h, ok := p.ownHealth(rec); ok {
+		if h.Version != version {
+			return fmt.Errorf("NewzDeck Portable v%s is still running from this folder. Close its window and wait for the backend to exit before starting v%s", h.Version, version)
+		}
+		if heartbeatActive(h) {
+			return nil
+		}
+	} else {
+		if err := provisionRuntime(start); err != nil {
+			return fmt.Errorf("NewzDeck Portable could not prepare Python: %w", err)
+		}
+		server := filepath.Join(p.root, "server.py")
+		if err := validatePortablePath(p.root, server); err != nil {
+			return err
+		}
+		if st, err := os.Stat(server); err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("NewzDeck Portable could not read server.py. Extract the complete ZIP and try again")
+		}
+		var token [32]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return err
+		}
+		generation := fmt.Sprintf("%x", token[:])
+		env := p.childEnv(map[string]string{
+			"NEWZDECK_PORTABLE_ROOT": p.root, "NEWZDECK_PORTABLE_ID": p.id,
+			"NEWZDECK_PORTABLE_GENERATION": generation, "NEWZDECK_PORT": strconv.Itoa(rec.Port),
+			"NEWZDECK_LAUNCHER_PID": strconv.Itoa(os.Getpid()),
+		})
+		if err := launchDetached(runtimePython(), env, "-B", server); err != nil {
+			return fmt.Errorf("NewzDeck Portable could not start its backend: %w", err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			rec = p.portRecord()
+			if rec.Generation == generation {
+				if h, ok := p.ownHealth(rec); ok && h.Version == version {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("NewzDeck Portable did not start. Check storage permissions and %s", filepath.Join(p.storage, "logs", "backend-startup.log"))
+			}
+			time.Sleep(125 * time.Millisecond)
+		}
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/", rec.Port)
+	if err := launchDetached(browser, p.childEnv(map[string]string{}), desktopBrowserArguments(browser, url, profile, private)...); err != nil {
+		return fmt.Errorf("NewzDeck Portable could not open its browser window: %w", err)
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	for time.Now().Before(deadline) {
+		if h, ok := p.ownHealth(rec); ok && heartbeatActive(h) {
+			return nil
+		}
+		time.Sleep(125 * time.Millisecond)
+	}
+	return fmt.Errorf("NewzDeck Portable started its backend, but its browser did not connect. Close any window for this folder and try again with Chrome, Firefox, or Edge")
+}
+
 func main() {
 	started := time.Now()
+	if len(os.Args) == 2 && os.Args[1] == "--browser-options" {
+		listDesktopBrowsers()
+		return
+	}
+	if handleBrowserHandoff(started) {
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--open-easynews" {
+		detected, err := detectPortable()
+		if err == nil {
+			portable = detected
+			err = openEasynews()
+		}
+		if err != nil {
+			messageBox(err.Error(), "Open Easynews", mbOK|mbIconError)
+		}
+		return
+	}
+	if detected, err := detectPortable(); err != nil {
+		messageBox(err.Error(), "NewzDeck Portable", mbOK|mbIconError)
+		return
+	} else if detected != nil {
+		for _, arg := range os.Args[1:] {
+			if arg == "--close-app-windows" || arg == "--taskbar-identify" {
+				return
+			}
+		}
+		if err := runPortable(started, detected); err != nil {
+			messageBox(err.Error(), "NewzDeck Portable", mbOK|mbIconError)
+		}
+		return
+	}
 	for _, arg := range os.Args[1:] {
 		if arg == "--close-app-windows" {
 			os.Exit(closeNewzDeckBrowserWindows(started))

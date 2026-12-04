@@ -19,6 +19,8 @@ import queue
 import shutil
 import re
 import secrets
+import sqlite3
+import select
 import socket
 import subprocess
 import ssl
@@ -31,13 +33,15 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+import weakref
 import zlib
 import traceback
 import zipfile
 import xml.etree.ElementTree as ET
-from collections import deque, OrderedDict
+from collections import Counter, deque, OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
@@ -59,10 +63,6 @@ STATIC_DIR = APP_DIR / "static"
 # server is executed directly from source; remove only NewzDeck's adjacent app
 # bytecode cache before loading sibling modules and do not recreate it.
 sys.dont_write_bytecode = True
-try:
-    shutil.rmtree(APP_DIR / "__pycache__", ignore_errors=True)
-except Exception:
-    pass
 
 def _load_app_source_module(module_name: str, module_path: Path):
     """Load one NewzDeck-owned sibling module from the current source bytes.
@@ -88,12 +88,27 @@ def _load_app_source_module(module_name: str, module_path: Path):
         raise
     return module
 
+PORTABLE = None
+if os.path.lexists(APP_DIR / "NewzDeck.portable"):
+    _portable_module = _load_app_source_module("newzdeck_portable_runtime", APP_DIR / "portable_runtime.py")
+    PORTABLE = _portable_module.PortableRuntime.from_launcher(APP_DIR)
+else:
+    shutil.rmtree(APP_DIR / "__pycache__", ignore_errors=True)
+
 # The embedded Windows Python runtime may not place APP_DIR on sys.path.
 # Load NewzDeck-owned source through the existing bytecode-safe mechanism.
 _flat_output_module = _load_app_source_module(
     "newzdeck_flat_output", APP_DIR / "flat_output.py"
 )
 flatten_completed_folder = _flat_output_module.flatten_completed_folder
+_spam_filter_module = _load_app_source_module(
+    "newzdeck_spam_filter", APP_DIR / "spam_filter.py"
+)
+annotate_spam_scores = _spam_filter_module.annotate_spam_scores
+_header_index_module = _load_app_source_module(
+    "newzdeck_header_index", APP_DIR / "header_index.py"
+)
+LocalHeaderIndex = _header_index_module.LocalHeaderIndex
 
 def user_data_root() -> Path:
     """Return NewzDeck's version-independent per-user storage directory."""
@@ -148,10 +163,11 @@ def _merge_rebrand_tree(source: Path, target: Path) -> None:
     except OSError:
         pass
 
-USER_ROOT = user_data_root()
-_merge_rebrand_tree(legacy_user_data_root(), USER_ROOT)
+USER_ROOT = PORTABLE.storage if PORTABLE else user_data_root()
+if not PORTABLE:
+    _merge_rebrand_tree(legacy_user_data_root(), USER_ROOT)
 DATA_DIR = USER_ROOT / "data"
-BACKEND_STARTUP_LOG_FILE = DATA_DIR / "backend-startup.log"
+BACKEND_STARTUP_LOG_FILE = (USER_ROOT / "logs" if PORTABLE else DATA_DIR) / "backend-startup.log"
 
 def _rotate_backend_startup_log() -> None:
     """Keep backend startup diagnostics bounded while retaining two prior files."""
@@ -209,7 +225,7 @@ PROVIDERS_FILE = DATA_DIR / "providers.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 DOWNLOADS_FILE = DATA_DIR / "downloads.json"
 SAVED_SEARCHES_FILE = DATA_DIR / "saved-searches.json"
-DIAGNOSTICS_LOG_FILE = DATA_DIR / "diagnostics.log"
+DIAGNOSTICS_LOG_FILE = (USER_ROOT / "logs" if PORTABLE else DATA_DIR) / "diagnostics.log"
 NAME_RESOLUTION_CACHE_FILE = DATA_DIR / "name-resolution-cache.json"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -221,7 +237,10 @@ VIDEO_THUMB_SAMPLE_MB = 24
 PREVIEW_WORKER_COUNT = 80
 PREVIEW_SOCKET_TIMEOUT = 7.0
 BROWSE_HEADER_POOL_SIZE = 2
-BROWSE_HEADER_IDLE_CLOSE_SECONDS = 10.0
+# Off switch for one release: set NEWZDECK_CONNECTION_BUDGET=0.
+CONNECTION_BUDGET_ENABLED = os.environ.get("NEWZDECK_CONNECTION_BUDGET", "1") != "0"
+BROWSE_HEADER_IDLE_CLOSE_SECONDS = 60.0
+BROWSE_HEADER_IDLE_CLOSE_SMALL_ACCOUNT_SECONDS = 10.0
 SMART_BROWSE_WORKER_COUNT = 2
 PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS = 3.0
 NAME_RESOLUTION_WORKER_COUNT = 3
@@ -230,6 +249,42 @@ NAME_RESOLUTION_SOCKET_TIMEOUT = 4.5
 NAME_RESOLUTION_REPRESENTATIVE_PROBES = 3
 NAME_RESOLUTION_METADATA_MAX_BYTES = 4 * 1024 * 1024
 NAME_RESOLUTION_ARCHIVE_PROBE_BYTES = 512 * 1024
+_ARCHIVE_INSPECTION_LOCK = threading.Lock()
+_archive_foreground_active = False
+_archive_background_check = None
+
+
+def _claim_archive_inspection(check, *, background=False):
+    global _archive_foreground_active, _archive_background_check
+    with _ARCHIVE_INSPECTION_LOCK:
+        if _archive_foreground_active or (background and _archive_background_check is not None):
+            return False
+        if background:
+            _archive_background_check = check
+        else:
+            _archive_foreground_active = True
+            if _archive_background_check is not None:
+                _archive_background_check.preempt()
+        return True
+
+
+def _release_archive_inspection(*, background=False):
+    global _archive_foreground_active, _archive_background_check
+    with _ARCHIVE_INSPECTION_LOCK:
+        if background:
+            _archive_background_check = None
+        else:
+            _archive_foreground_active = False
+
+ARCHIVE_HEADER_WIRE_LIMIT = 64 * 1024
+ARCHIVE_CONTENTS_CACHE_MAX = 128
+ARCHIVE_CONTENTS_CACHE_TTL_SECONDS = 600
+ARCHIVE_AVAILABILITY_CACHE_MAX = 512
+ARCHIVE_AVAILABILITY_CACHE_TTL_SECONDS = 60
+_ARCHIVE_CONTENTS_LOCK = threading.Lock()
+_ARCHIVE_CONTENTS_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_ARCHIVE_AVAILABILITY_LOCK = threading.Lock()
+_ARCHIVE_AVAILABILITY_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 NAME_RESOLUTION_ARCHIVE_WIRE_MAX_BYTES = 768 * 1024
 DEFAULT_THUMB_CACHE_GB = 2
 MAX_CONCURRENT_DOWNLOADS = 6
@@ -305,7 +360,7 @@ DEFAULT_BANDWIDTH_SCHEDULE_END = "23:00"
 DEFAULT_BANDWIDTH_SCHEDULE_LIMIT_MB_S = 25.0
 DEFAULT_COMPLETION_NOTIFICATION = False
 DEFAULT_COMPLETION_OPEN_FOLDER = False
-APP_VERSION = "3.7.34"
+APP_VERSION = "3.7.35"
 
 def installed_version() -> str:
     """Return the version currently installed on disk.
@@ -326,8 +381,8 @@ BACKEND_PROCESS_STARTED_AT = time.monotonic()
 
 def _is_installed_runtime() -> bool:
     """Recognize both current Inno Setup installs and the retired legacy marker."""
-    return (APP_DIR / "unins000.exe").exists() or (APP_DIR / "Uninstall.exe").exists()
-DEFAULT_DOWNLOAD_DIR = Path(os.environ.get("NEWZDECK_DEFAULT_DOWNLOAD_DIR", "").strip() or (Path.home() / "Downloads" / "NewzDeck"))
+    return not PORTABLE and ((APP_DIR / "unins000.exe").exists() or (APP_DIR / "Uninstall.exe").exists())
+DEFAULT_DOWNLOAD_DIR = USER_ROOT / "downloads" if PORTABLE else Path(os.environ.get("NEWZDECK_DEFAULT_DOWNLOAD_DIR", "").strip() or (Path.home() / "Downloads" / "NewzDeck"))
 DOWNLOAD_DIR = DEFAULT_DOWNLOAD_DIR
 
 UNRAR_MANAGED_VERSION = "7.23"
@@ -345,8 +400,8 @@ PAR2_MANAGED_DIR = DATA_DIR / "tools" / f"par2cmdline-turbo-{PAR2_MANAGED_VERSIO
 PAR2_MANAGED_EXE = PAR2_MANAGED_DIR / "par2.exe"
 PAR2_TOOL_STATUS_FILE = DATA_DIR / "par2-tool-status.json"
 
-SERVICE_MODE = os.environ.get("NEWZDECK_SERVICE") == "1"
-DESKTOP_MODE = (os.environ.get("NEWZDECK_DESKTOP") == "1" or os.environ.get("USENET_BROWSER_DESKTOP") == "1") and not SERVICE_MODE
+SERVICE_MODE = not PORTABLE and os.environ.get("NEWZDECK_SERVICE") == "1"
+DESKTOP_MODE = bool(PORTABLE) or ((os.environ.get("NEWZDECK_DESKTOP") == "1" or os.environ.get("USENET_BROWSER_DESKTOP") == "1") and not SERVICE_MODE)
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_last_heartbeat = time.monotonic()
 _desktop_heartbeat_seen = False
@@ -361,7 +416,108 @@ def desktop_heartbeat_state() -> tuple[float, bool]:
     with _desktop_heartbeat_lock:
         return _desktop_last_heartbeat, _desktop_heartbeat_seen
 
+_DESKTOP_WINDOW_LOCK = threading.Lock()
+_DESKTOP_WINDOW_HANDOFF: dict[str, Any] | None = None
+
+
+def _desktop_window_status(token: str, action: str) -> dict[str, Any]:
+    with _DESKTOP_WINDOW_LOCK:
+        handoff = _DESKTOP_WINDOW_HANDOFF
+        if not handoff or not re.fullmatch(r'[0-9a-f]{64}', token) or not secrets.compare_digest(token, handoff['token']):
+            return {'status': 'expired'}
+        if time.monotonic() >= handoff['deadline']:
+            return {'status': 'expired'}
+        transitions = {'claim': ('starting', 'opening'), 'ready': ('opening', 'ready'), 'failed': ('opening', 'failed')}
+        if action in transitions:
+            before, after = transitions[action]
+            if handoff['status'] != before:
+                return {'status': handoff['status'], 'accepted': False}
+            handoff['status'] = after
+            return {'status': after, 'accepted': True}
+        return {'status': handoff['status']}
+
+
+def _start_desktop_window_handoff(port: int) -> str:
+    global _DESKTOP_WINDOW_HANDOFF
+    launcher = APP_DIR / 'NewzDeck.exe'
+    if sys.platform != 'win32' or not (DESKTOP_MODE or SERVICE_MODE) or not launcher.is_file():
+        raise ValueError('Save your settings and reopen NewzDeck from its shortcut to change browsers.')
+    with _DESKTOP_WINDOW_LOCK:
+        current = _DESKTOP_WINDOW_HANDOFF
+        if current and current['status'] in {'starting', 'opening'} and time.monotonic() < current['deadline']:
+            raise ValueError('A replacement window is already opening.')
+        token = secrets.token_hex(32)
+        _DESKTOP_WINDOW_HANDOFF = {'token': token, 'status': 'starting', 'deadline': time.monotonic() + 35}
+        if SERVICE_MODE:
+            try:
+                _ensure_tray_running()
+                tray_helper_request('replace_window', token=token, port=int(port), timeout=10.0)
+            except Exception:
+                _DESKTOP_WINDOW_HANDOFF = None
+                raise ValueError('Start the NewzDeck tray icon (Settings -> Background -> Show Tray Icon) or reopen NewzDeck from its shortcut to relaunch the window.') from None
+        else:
+            try:
+                subprocess.Popen([str(launcher), f'--replace-window={token}', f'--backend-port={int(port)}'],
+                                 cwd=APP_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+            except OSError:
+                _DESKTOP_WINDOW_HANDOFF = None
+                raise ValueError('Could not open a replacement NewzDeck window.') from None
+    return token
+
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+HEADER_INDEX = LocalHeaderIndex(DATA_DIR, portable=PORTABLE)
+
+
+class HeaderIndexWriter:
+    """Save browsed pages to the local index after the page was sent."""
+
+    MAX_PENDING = 64
+
+    def __init__(self, index) -> None:
+        self.index = index
+        self.cond = threading.Condition()
+        self.pending: list[tuple[tuple, dict[str, Any]]] = []
+        self.busy = False
+        self.dropped = 0
+        self.thread: threading.Thread | None = None
+
+    def submit(self, account: Any, group: str, articles: list[dict[str, Any]], **options) -> None:
+        with self.cond:
+            if len(self.pending) >= self.MAX_PENDING:
+                self.pending.pop(0)
+                self.dropped += 1
+                if self.dropped in (1, 10, 100) or self.dropped % 1000 == 0:
+                    DIAGNOSTICS.event("warning", "browse", f"Local header index is behind; {self.dropped} pages were not saved", group=group)
+            self.pending.append(((account, group, articles), options))
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self._run, daemon=True, name="newzdeck-header-index")
+                self.thread.start()
+            self.cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self.cond:
+                self.busy = False
+                self.cond.notify_all()
+                if not self.pending and not self.cond.wait_for(lambda: self.pending, timeout=30):
+                    self.thread = None
+                    return
+                args, options = self.pending.pop(0)
+                self.busy = True
+            try:
+                self.index.ingest_articles(*args, **options)
+            except Exception as exc:
+                DIAGNOSTICS.event("warning", "browse", f"Local header indexing failed: {exc}", group=args[1])
+
+    def settled(self, timeout: float = 5.0):
+        """Return the index once earlier pages are saved, for readers and settings."""
+        with self.cond:
+            self.cond.wait_for(lambda: not self.pending and not self.busy, timeout=timeout)
+        return self.index
+
+
+HEADER_INDEX_WRITER = HeaderIndexWriter(HEADER_INDEX)
 _rotate_backend_startup_log()
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 THUMB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -452,7 +608,7 @@ BROWSE_LARGE_PAGE_THRESHOLD = 1000
 
 _BROWSER_PERF_LOCK = threading.RLock()
 _BROWSER_PERF_SAMPLE_LIMIT = 240
-_BROWSER_PERF_ALLOWED_MODES = {"images", "videos", "media", "all"}
+_BROWSER_PERF_ALLOWED_MODES = {"images", "videos", "media", "archives", "all"}
 _BROWSER_PERF_ALLOWED_CLIENT_STAGES = {"headers", "render", "group_index", "virtualize", "search", "thumbnail", "thumbnail_queue", "thumbnail_prefetch_dwell", "thumbnail_visible_wait", "thumbnail_task_identity", "thumbnail_admission", "video_thumbnail_client_lifecycle", "video_thumbnail_client_cancel", "thumbnail_http", "thumbnail_post", "thumbnail_recovery", "thumbnail_server_pair", "thumbnail_transport_gap", "video_thumbnail_http", "video_thumbnail_post", "video_thumbnail_policy", "video_thumbnail_server_pair", "video_thumbnail_transport_gap", "name_resolution_batch", "name_resolution_render_wait", "preview", "viewer_preload"}
 _BROWSER_PERF_CLIENT: dict[tuple[str, str], deque[float]] = {}
 _BROWSER_PERF_SERVER: dict[tuple[str, str], deque[float]] = {}
@@ -542,13 +698,13 @@ def _video_request_begin(request_id: str, mode: str, provider_id: str, group: st
     _video_request_overlap_counts(mode)
     return request_id
 
-def _mark_video_requests_superseded(provider_id: str, group: str, current_token: str) -> None:
+def _mark_video_requests_superseded(provider_id: str, group: str, current_token: str, stopped: bool = False) -> None:
     now = time.monotonic(); touched_modes: set[str] = set()
     with _BROWSER_VIDEO_REQUEST_LOCK:
         for row in _BROWSER_VIDEO_ACTIVE_REQUESTS.values():
-            if row.get("provider_id") != provider_id:
+            if _browse_session_owner(row.get("provider_id"), row.get("browse_session")) != _browse_session_owner(provider_id, current_token):
                 continue
-            if row.get("browse_session") == current_token and row.get("group") == group:
+            if not stopped and row.get("browse_session") == current_token and row.get("group") == group:
                 continue
             if row.get("superseded_at") is None:
                 row["superseded_at"] = now; touched_modes.add(str(row.get("mode") or "all"))
@@ -677,13 +833,32 @@ def _overview_chunk_ranges(start: int, end: int, chunk_size: int = BROWSE_OVERVI
         ranges.append((low, high)); high = low - 1
     return ranges
 
-def _first_paint_overview_range(fetch_start: int, fetch_end: int, start_num: int, end_num: int, limit: int, progressive: bool, smart_binaries: bool) -> tuple[int, int, bool]:
+def _first_paint_overview_range(fetch_start: int, fetch_end: int, start_num: int, end_num: int, limit: int, progressive: bool, smart_binaries: bool, direction: str = "newest") -> tuple[int, int, bool]:
     span = max(0, int(fetch_end) - int(fetch_start) + 1)
     if progressive and smart_binaries and int(limit) >= BROWSE_LARGE_PAGE_THRESHOLD and span > BROWSE_FIRST_PAINT_HEADERS:
+        if direction == "oldest":
+            first_start = max(int(fetch_start), int(start_num))
+            return first_start, min(int(fetch_end), int(end_num), first_start + BROWSE_FIRST_PAINT_HEADERS - 1), True
         first_end = min(int(fetch_end), int(end_num))
         first_start = max(int(fetch_start), int(start_num), first_end - BROWSE_FIRST_PAINT_HEADERS + 1)
         return first_start, first_end, True
     return int(fetch_start), int(fetch_end), False
+
+
+def _browse_page_bounds(low: int, high: int, page: int, limit: int, direction: str) -> tuple[int, int]:
+    offset = (page - 1) * limit
+    if direction == "oldest":
+        start = low + offset
+        return start, min(high, start + limit - 1)
+    end = high - offset
+    return max(low, end - limit + 1), end
+
+
+def _browse_page_cursor(page: int, page_count: int, scanned_end: int, direction: str) -> dict[str, Any]:
+    next_page = scanned_end + 1 if scanned_end < page_count else 0
+    return {"direction": direction, "scanned_page_end": scanned_end, "next_page": next_page,
+            "has_next": bool(next_page), "has_previous": page > 1,
+            "next_older_page": next_page, "has_older": bool(next_page), "has_newer": page > 1}
 
 def _article_page_cache_article_budget() -> int:
     """Bound recent-page RAM by both page count and approximate article objects."""
@@ -701,55 +876,171 @@ def _article_page_cache_article_budget() -> int:
         return 220000
     return 300000
 
+def _article_page_cache_byte_budget() -> int:
+    return min(400 * 1024 * 1024, _article_page_cache_article_budget() * 1800)
+
+
+def _article_page_bytes(entry: dict[str, Any]) -> int:
+    """Estimate a page's memory. Measured: about 1,450 bytes a post and 350 a part."""
+    size = entry.get("bytes")
+    if size is None:
+        articles = (entry.get("payload") or {}).get("articles") or []
+        size = entry["bytes"] = sum(1450 + 350 * len(a.get("segments") or ()) for a in articles)
+    return size
+
+
 def _trim_article_page_cache_locked() -> None:
-    total_articles = sum(len((entry.get("payload") or {}).get("articles") or []) for entry in ARTICLE_PAGE_CACHE.values())
-    article_budget = _article_page_cache_article_budget()
-    if len(ARTICLE_PAGE_CACHE) <= ARTICLE_PAGE_CACHE_MAX_ENTRIES and total_articles <= article_budget:
+    total = sum(map(_article_page_bytes, ARTICLE_PAGE_CACHE.values()))
+    budget = _article_page_cache_byte_budget()
+    if len(ARTICLE_PAGE_CACHE) <= ARTICLE_PAGE_CACHE_MAX_ENTRIES and total <= budget:
         return
     ordered = sorted(ARTICLE_PAGE_CACHE.items(), key=lambda kv: float(kv[1].get("cached_at", 0) or 0))
-    for key, entry in ordered:
-        if len(ARTICLE_PAGE_CACHE) <= ARTICLE_PAGE_CACHE_MAX_ENTRIES and total_articles <= article_budget:
+    # The newest page stays, because it is being shown or built.
+    for key, entry in ordered[:-1]:
+        if len(ARTICLE_PAGE_CACHE) <= ARTICLE_PAGE_CACHE_MAX_ENTRIES and total <= budget:
             break
-        removed = ARTICLE_PAGE_CACHE.pop(key, None)
-        if removed is not None:
-            total_articles -= len((removed.get("payload") or {}).get("articles") or [])
+        if ARTICLE_PAGE_CACHE.pop(key, None) is not None:
+            total -= _article_page_bytes(entry)
 
 # v3.6.7 browsing-session registry. Thumbnail/full-preview requests carry a
 # short-lived browser-session token so work from a group/view that the user has
 # already left can be interrupted inside BODY streaming instead of continuing to
 # consume provider sockets in the background.
 _BROWSE_SESSION_LOCK = threading.RLock()
-_BROWSE_SESSIONS: dict[str, dict[str, Any]] = {}
+_BROWSE_SESSIONS: dict[tuple[str, str], dict[str, Any]] = {}
+_BROWSE_OWNER_TOKEN = re.compile(r"([a-zA-Z0-9-]{8,64})\.([0-9]{1,15})")
 SMART_BROWSE_EXECUTOR = ThreadPoolExecutor(max_workers=SMART_BROWSE_WORKER_COUNT, thread_name_prefix="usenet-browse-smart")
 
 class BrowseSessionCancelled(RuntimeError):
     pass
 
-def register_browse_session(provider_id: str, group: str, token: str) -> dict[str, Any]:
+def _browse_session_owner(provider_id: str, token: str) -> tuple[str, str]:
+    match = _BROWSE_OWNER_TOKEN.fullmatch(token or "")
+    return ("owner", match[1]) if match else ("legacy", provider_id)
+
+
+def register_browse_session(provider_id: str, group: str, token: str, *, stop: bool = False) -> dict[str, Any]:
     provider_id = str(provider_id or "").strip()
     group = str(group or "").strip()
     token = str(token or "").strip()[:160]
     if not provider_id or not group or not token:
         raise ValueError("Provider, newsgroup, and browsing session are required")
+    owner = _browse_session_owner(provider_id, token)
+    match = _BROWSE_OWNER_TOKEN.fullmatch(token)
+    sequence = int(match[2]) if match else 0
     with _BROWSE_SESSION_LOCK:
-        _BROWSE_SESSIONS[provider_id] = {"token": token, "group": group, "updated": time.monotonic()}
-    _mark_video_requests_superseded(provider_id, group, token)
+        current = _BROWSE_SESSIONS.get(owner)
+        if current and (sequence < current["sequence"] or stop and token != current["token"] and sequence == current["sequence"]):
+            raise BrowseSessionCancelled("Browsing request superseded by a newer newsgroup session")
+        if current and current["token"] == token and not stop:
+            if current["stopped"] or current["group"] != group or current["provider"] != provider_id:
+                raise BrowseSessionCancelled("Browsing request superseded by a newer newsgroup session")
+            return {"ok": True, "provider_id": provider_id, "group": group, "browse_session": token}
+        _BROWSE_SESSIONS[owner] = {
+            "token": token, "sequence": sequence, "provider": provider_id, "group": group,
+            "stopped": stop, "clients": set(), "updated": time.monotonic(),
+        }
+        # Replace the record before closing sockets. Cancellation checks do not take
+        # the lock, so a closed socket must already belong to a replaced session.
+        if current:
+            for client in current["clients"]:
+                client.abort()
+        if len(_BROWSE_SESSIONS) > 512:
+            stale = sorted(_BROWSE_SESSIONS, key=lambda key: _BROWSE_SESSIONS[key]["updated"])
+            for victim in stale:
+                if victim != owner and not _BROWSE_SESSIONS[victim]["clients"]:
+                    del _BROWSE_SESSIONS[victim]
+                    break
+    _mark_video_requests_superseded(provider_id, group, token, stop)
     return {"ok": True, "provider_id": provider_id, "group": group, "browse_session": token}
+
+
+class BrowseCancellation:
+    def __init__(self, provider_id: str, group: str, token: str, on_cancel=None):
+        self.provider = provider_id
+        self.group = group
+        self.token = token
+        self.owner = _browse_session_owner(provider_id, token)
+        self.on_cancel = on_cancel
+        self.disconnected = False
+        self.preempted = False
+        self.clients = set()
+
+    def _live(self) -> bool:
+        current = _BROWSE_SESSIONS.get(self.owner)
+        valid = not self.token or (current and not current["stopped"] and current["token"] == self.token
+                                   and current["group"] == self.group and current["provider"] == self.provider)
+        return bool(valid and not self.disconnected and not self.preempted)
+
+    def __call__(self) -> None:
+        # Runs for every decoded line, so live work must not queue for the lock.
+        # Session records are replaced, never edited, so this read is consistent.
+        # Callers that publish a result hold the lock themselves.
+        if self._live():
+            return
+        with _BROWSE_SESSION_LOCK:
+            if self._live():
+                return
+            if self.on_cancel:
+                self.on_cancel()
+            raise BrowseSessionCancelled("Browsing request superseded by a newer newsgroup session")
+
+    def preempt(self) -> None:
+        """Stop this optional request while keeping its Browse session active."""
+        with _BROWSE_SESSION_LOCK:
+            self.preempted = True
+            for client in self.clients:
+                client.abort()
+
+    @contextmanager
+    def track(self, client):
+        with _BROWSE_SESSION_LOCK:
+            self()
+            session = _BROWSE_SESSIONS.get(self.owner) if self.token else None
+            self.clients.add(client)
+            if session:
+                session["clients"].add(client)
+        try:
+            yield
+        finally:
+            with _BROWSE_SESSION_LOCK:
+                self.clients.discard(client)
+                if session:
+                    session["clients"].discard(client)
+
+    @contextmanager
+    def watch_disconnect(self, connection):
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(0.025):
+                try:
+                    readable, _, _ = select.select([connection], [], [], 0)
+                    if not readable or connection.recv(1, socket.MSG_PEEK):
+                        continue
+                except OSError:
+                    pass
+                with _BROWSE_SESSION_LOCK:
+                    if not done.is_set():
+                        self.disconnected = True
+                        for client in self.clients:
+                            client.abort()
+                return
+
+        watcher = threading.Thread(target=watch, daemon=True, name="browse-disconnect")
+        watcher.start()
+        try:
+            yield
+        finally:
+            done.set()
+            # The connection may immediately serve another HTTP request.
+            # Stop peeking before its handler can read from the same socket.
+            watcher.join()
+
 
 def browse_session_cancel_check(provider_id: str, group: str, token: str, on_cancel=None):
     token = str(token or "").strip()
-    if not token:
-        return None
-    provider_id = str(provider_id or "").strip(); group = str(group or "").strip()
-    def check() -> None:
-        with _BROWSE_SESSION_LOCK:
-            current = _BROWSE_SESSIONS.get(provider_id)
-        if not current or current.get("token") != token or current.get("group") != group:
-            if callable(on_cancel):
-                try: on_cancel()
-                except Exception: pass
-            raise BrowseSessionCancelled("Browsing request superseded by a newer newsgroup session")
-    return check
+    return BrowseCancellation(str(provider_id or "").strip(), str(group or "").strip(), token, on_cancel) if token else None
 
 _THUMB_STATS_LOCK = threading.Lock()
 _THUMB_STATS_CACHE: dict[str, Any] | None = None
@@ -764,6 +1055,10 @@ _PREVIEW_CLEANUP_LOCK = threading.Lock()
 _PREVIEW_CLEANUP_LAST = 0.0
 _PREVIEW_CLEANUP_RUNNING = False
 PREVIEW_CLEANUP_INTERVAL_SECONDS = 300.0
+PREVIEW_CACHE_MAX_BYTES = 4 * 1024 ** 3
+PREVIEW_CACHE_MAX_FILES = 10_000  # more only slows cleanup down
+PREVIEW_CACHE_LOW_DISK_BYTES = 2 * 1024 ** 3
+PREVIEW_CACHE_IN_USE_SECONDS = 600
 
 def _provider_group_cache_signature(provider: dict[str, Any]) -> str:
     raw = json.dumps({
@@ -886,7 +1181,85 @@ def _atomic_text_write(path: Path, text: str, *, replace_retry_seconds: float = 
 
 SETTINGS_SAVE_RETRY_SECONDS = 3.0
 SETTINGS_SAVE_RETRYABLE_WINERRORS = frozenset({5, 32, 33})
-_SETTINGS_SAVE_WRITE_LOCK = threading.Lock()
+_SETTINGS_SAVE_WRITE_LOCK = threading.RLock()
+_settings_file_stamp = None
+_settings_epoch = secrets.token_hex(12)
+_settings_revision = 0
+_browser_tabs_revision = 0
+BROWSER_TAB_LIMIT = 20
+_group_setting_revisions: dict[tuple[str, str], int] = {}
+_GROUP_SETTING_FIELDS = frozenset({
+    'content_filter', 'status_filter', 'article_sort', 'binary_package_filter',
+    'binary_package_sort', 'thumbnail_size', 'view_mode', 'article_limit',
+    'continuous_browse', 'recent_searches',
+})
+
+
+class SettingsConflict(ValueError):
+    pass
+
+
+def _invalidate_settings_snapshots() -> None:
+    global _settings_epoch, _settings_revision, _browser_tabs_revision
+    _settings_epoch = secrets.token_hex(12)
+    _settings_revision = 0
+    _browser_tabs_revision = 0
+    _group_setting_revisions.clear()
+
+
+def _settings_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _read_settings_for_update() -> dict[str, Any]:
+    """Read settings under the write lock and fence externally replaced snapshots."""
+    global _settings_file_stamp
+    try:
+        with SETTINGS_FILE.open(encoding='utf-8-sig') as stream:
+            stamp = _settings_stamp(os.fstat(stream.fileno()))
+            current = json.load(stream)
+        if not isinstance(current, dict):
+            raise ValueError('Expected a settings object')
+    except FileNotFoundError:
+        stamp, current = None, {}
+    except (OSError, ValueError) as exc:
+        _invalidate_settings_snapshots()
+        raise SettingsConflict('Settings could not be read. Restore or repair settings.json before saving.') from exc
+    if stamp != _settings_file_stamp:
+        _invalidate_settings_snapshots()
+        _settings_file_stamp = stamp
+    return current
+
+
+def _settings_revision_token() -> str:
+    return f'{_settings_epoch}:{_settings_revision}'
+
+
+def _browser_tabs_revision_token() -> str:
+    return f'{_settings_epoch}:{_browser_tabs_revision}'
+
+
+def _patch_group_settings(current: dict, patch: dict, revision: str) -> tuple[str, set[str]]:
+    epoch, _, revision_number = str(revision or '').partition(':')
+    if epoch != _settings_epoch or not revision_number.isdecimal() or len(revision_number) > 16:
+        raise SettingsConflict('Settings changed. Reload the saved preferences and try again.')
+    base = int(revision_number)
+    key = patch.get('key')
+    fields = patch.get('fields')
+    reset = patch.get('reset') is True
+    if not isinstance(key, str) or len(key) > 650 or not all(key.partition('::')[::2]) or '::' not in key:
+        raise ValueError('A provider and newsgroup are required')
+    if not reset and (not isinstance(fields, dict) or not fields or not fields.keys() <= _GROUP_SETTING_FIELDS):
+        raise ValueError('Invalid newsgroup preference fields')
+    touched = _GROUP_SETTING_FIELDS if reset else fields.keys()
+    if base > _settings_revision or any(_group_setting_revisions.get((key, field), 0) > base for field in (*touched, '*')):
+        raise SettingsConflict('These newsgroup preferences changed in another tab. Try again with the saved values.')
+    groups = dict(current.get('group_states') or {}) if isinstance(current.get('group_states'), dict) else {}
+    old = groups.pop(key, None)
+    if not reset:
+        groups[key] = {**(old if isinstance(old, dict) else {}), **fields, 'updated_ts': round(time.time() * 1000)}
+    current['group_states'] = groups
+    return key, {'*'} if reset else set(fields)
 _SETTINGS_SAVE_STATS_LOCK = threading.Lock()
 _SETTINGS_SAVE_STATS = {
     "attempts": 0, "successes": 0, "recovered_after_retry": 0, "retry_attempts": 0,
@@ -902,6 +1275,11 @@ def settings_save_reliability_snapshot() -> dict[str, Any]:
         }
 
 def _settings_json_write(value: Any) -> None:
+    global _settings_file_stamp
+    if PORTABLE and isinstance(value, dict):
+        value = dict(value)
+        for key, subtree in (("download_folder", "downloads"), ("watch_folder", "watch-nzb")):
+            value[key] = PORTABLE.stored_path(value.get(key) or subtree, within=subtree)
     text = json.dumps(value, indent=2, ensure_ascii=False)
     started = time.perf_counter()
     with _SETTINGS_SAVE_WRITE_LOCK:
@@ -913,6 +1291,7 @@ def _settings_json_write(value: Any) -> None:
                 replace_retry_seconds=SETTINGS_SAVE_RETRY_SECONDS,
                 retryable_winerrors=SETTINGS_SAVE_RETRYABLE_WINERRORS,
             )
+            _settings_file_stamp = _settings_stamp(SETTINGS_FILE.stat())
         except OSError as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 3)
             winerror = int(getattr(exc, "winerror", 0) or 0)
@@ -944,6 +1323,27 @@ def _settings_json_write(value: Any) -> None:
             except Exception:
                 pass
 
+_SETTINGS_READ_LOCK = threading.Lock()
+_SETTINGS_READ: tuple[Any, dict[str, Any]] = (None, {})
+
+
+def current_settings() -> dict[str, Any]:
+    """Return the saved settings, reading the file only when it changed."""
+    global _SETTINGS_READ
+    try:
+        info = SETTINGS_FILE.stat()
+        stamp = (str(SETTINGS_FILE), info.st_mtime_ns, info.st_size)
+    except OSError:
+        return {}
+    with _SETTINGS_READ_LOCK:
+        if _SETTINGS_READ[0] != stamp:
+            raw = json_read(SETTINGS_FILE, None)
+            if not isinstance(raw, dict):
+                return {}
+            _SETTINGS_READ = (stamp, raw)
+        return dict(_SETTINGS_READ[1])
+
+
 def json_write(path: Path, value: Any) -> None:
     _atomic_text_write(path, json.dumps(value, indent=2, ensure_ascii=False))
 
@@ -963,18 +1363,46 @@ def _load_download_dir_setting() -> Path:
     try:
         raw = json_read(SETTINGS_FILE, {})
         configured = str(raw.get("download_folder", "") or "").strip() if isinstance(raw, dict) else ""
-        p = Path(configured).expanduser() if configured else DEFAULT_DOWNLOAD_DIR
+        p = _managed_folder(configured, DEFAULT_DOWNLOAD_DIR, "downloads")
         p.mkdir(parents=True, exist_ok=True)
         return p
     except Exception:
         DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
         return DEFAULT_DOWNLOAD_DIR
 
+def _managed_folder(value: str, default: Path, subtree: str) -> Path:
+    if PORTABLE:
+        return PORTABLE.path(value or default, within=subtree)
+    return Path(value).expanduser() if value else default
+
+def _portable_settings_view(settings: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(settings)
+    for key, subtree in (("download_folder", "downloads"), ("watch_folder", "watch-nzb")):
+        try:
+            settings[key] = str(PORTABLE.path(settings.get(key) or subtree, within=subtree))
+        except (ValueError, OSError):
+            settings[key] = str(PORTABLE.path(subtree))
+            if key == "watch_folder":
+                settings["watch_folder_enabled"] = False
+    return settings
+
+
 DOWNLOAD_DIR = _load_download_dir_setting()
+_portable_secrets: dict[str, str] = {}
+_portable_secrets_lock = threading.Lock()
 
 def protect_secret(secret: str, machine_scope: bool | None = None) -> str:
     if not secret:
         return ""
+    if PORTABLE:
+        with _portable_secrets_lock:
+            key = next((key for key, value in _portable_secrets.items() if value == secret), "")
+            if not key:
+                if len(_portable_secrets) >= 1024:
+                    raise ValueError("Too many credentials in this portable session. Restart NewzDeck and re-enter the credentials you need.")
+                key = "session:" + secrets.token_hex(24)
+                _portable_secrets[key] = secret
+            return key
     raw = secret.encode("utf-8")
     if sys.platform == "win32":
         if machine_scope is None:
@@ -996,6 +1424,9 @@ def protect_secret(secret: str, machine_scope: bool | None = None) -> str:
 def unprotect_secret(value: str) -> str:
     if not value:
         return ""
+    if PORTABLE:
+        with _portable_secrets_lock:
+            return _portable_secrets.get(value, "")
     if (value.startswith("dpapi:") or value.startswith("dpapim:")) and sys.platform == "win32":
         prefix_len = 7 if value.startswith("dpapim:") else 6
         protected = base64.b64decode(value[prefix_len:])
@@ -1032,7 +1463,7 @@ def migrate_provider_secrets_machine_scope() -> int:
 
 _tray_helper_lock = threading.Lock()
 
-def tray_helper_request(action: str, *, path: str = "", initial: str = "", title: str = "", text: str = "", enabled: bool | None = None, args: list[str] | None = None, working_dir: str = "", log_path: str = "", timeout: float = 125.0) -> dict[str, Any]:
+def tray_helper_request(action: str, *, path: str = "", initial: str = "", title: str = "", text: str = "", enabled: bool | None = None, args: list[str] | None = None, working_dir: str = "", log_path: str = "", token: str = "", port: int = 0, timeout: float = 125.0) -> dict[str, Any]:
     """Ask the logged-in tray process to perform an interactive desktop action."""
     if sys.platform != "win32":
         raise ValueError("This action is only available on Windows")
@@ -1043,7 +1474,7 @@ def tray_helper_request(action: str, *, path: str = "", initial: str = "", title
         raise ValueError("The NewzDeck tray helper is not running. Use Settings > Background > Show Tray Icon and try again.")
     req_id = uuid.uuid4().hex
     reply = TRAY_REPLY_DIR / f"{req_id}.json"
-    request = {"id": req_id, "action": action, "path": path, "initial": initial, "title": title, "text": text, "enabled": enabled, "args": list(args or []), "working_dir": working_dir, "log_path": log_path}
+    request = {"id": req_id, "action": action, "path": path, "initial": initial, "title": title, "text": text, "enabled": enabled, "args": list(args or []), "working_dir": working_dir, "log_path": log_path, "token": token, "port": int(port or 0)}
     with _tray_helper_lock:
 
         deadline = time.monotonic() + min(timeout, 10.0)
@@ -1429,6 +1860,8 @@ _taskbar_identity_lock = threading.Lock()
 _taskbar_identity_last_launch = 0.0
 
 def _launch_taskbar_identity() -> bool:
+    if PORTABLE:
+        return False
     """Compatibility no-op for the retired picker-based taskbar helper.
 
     NewzDeck v3.6.5+ assigns taskbar identity from NewzDeck.exe itself. Keeping
@@ -1668,6 +2101,7 @@ def save_providers(providers: list[dict[str, Any]]) -> None:
     global _PROVIDERS_CACHE_MTIME_NS, _PROVIDERS_CACHE
     normalized = [dict(p) for p in providers if isinstance(p, dict)]
     json_write(PROVIDERS_FILE, normalized)
+    _OVER_UNSUPPORTED.clear()
     with _PROVIDERS_CACHE_LOCK:
         _PROVIDERS_CACHE = [dict(p) for p in normalized]
         _PROVIDERS_CACHE_MTIME_NS = _provider_file_mtime_ns()
@@ -1703,6 +2137,32 @@ def resolve_provider_for_purpose(origin_id: str, purpose: str) -> dict[str, Any]
         return candidates[0]
     raise ValueError(f"No enabled provider is configured for {purpose}")
 
+def _provider_account_key(provider: dict[str, Any]) -> tuple[str, int, bool, str]:
+    return (
+        str(provider.get("host", "")).strip().casefold(),
+        int(provider.get("port", 563) or 563),
+        bool(provider.get("ssl", True)),
+        str(provider.get("username", "")).strip().casefold(),
+    )
+
+def _effective_preview_provider(origin_id: str) -> dict[str, Any] | None:
+    try:
+        return resolve_provider_for_purpose(origin_id, "previews")
+    except ValueError:
+        return None
+
+def _same_account_provider_ids(provider_id: str) -> tuple[set[str], tuple[str, int, bool, str] | None]:
+    target_ids: set[str] = {str(provider_id)} if provider_id else set()
+    account_key: tuple[str, int, bool, str] | None = None
+    providers = get_providers()
+    origin = next((p for p in providers if str(p.get("id", "")) == str(provider_id)), None)
+    if origin is not None:
+        account_key = _provider_account_key(origin)
+        for item in providers:
+            if _provider_account_key(item) == account_key and item.get("id"):
+                target_ids.add(str(item["id"]))
+    return target_ids, account_key
+
 def public_provider(provider: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": provider.get("id"),
@@ -1711,7 +2171,7 @@ def public_provider(provider: dict[str, Any]) -> dict[str, Any]:
         "port": provider.get("port", 563),
         "ssl": bool(provider.get("ssl", True)),
         "username": provider.get("username", ""),
-        "has_password": bool(provider.get("password_protected")),
+        "has_password": bool(unprotect_secret(str(provider.get("password_protected") or ""))) if PORTABLE else bool(provider.get("password_protected")),
         "connections": int(provider.get("connections", 20)),
         "pipeline_depth": max(0, min(NNTP_PIPELINE_MAX_DEPTH, int(provider.get("pipeline_depth", 0) or 0))),
         "enabled": bool(provider.get("enabled", True)),
@@ -1744,6 +2204,9 @@ def decode_header_value(value: str) -> str:
 
 class NntpError(RuntimeError):
     pass
+
+class NntpConnectionLost(NntpError):
+    """The provider closed the connection before answering."""
 
 class SegmentFetchError(NntpError):
     """Structured failure for one article segment across one or more providers."""
@@ -1949,6 +2412,21 @@ def _download_article_cache_budget_mb(active_jobs: int = 1) -> tuple[int, int]:
     per_job = max(DOWNLOAD_ARTICLE_CACHE_MIN_PER_JOB_MB, min(512, total // jobs))
     return total, per_job
 
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: tuple[float, ssl.SSLContext] | None = None
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    """Reuse the verified TLS settings. Building them costs about 22 ms per connection."""
+    global _SSL_CONTEXT
+    with _SSL_CONTEXT_LOCK:
+        # Rebuild hourly so newly trusted certificates are picked up.
+        if _SSL_CONTEXT is None or time.monotonic() - _SSL_CONTEXT[0] > 3600:
+            _SSL_CONTEXT = (time.monotonic(), ssl.create_default_context())
+        return _SSL_CONTEXT[1]
+
+# Servers that rejected OVER as an unknown command. Forgotten after an hour.
+_OVER_UNSUPPORTED: dict[tuple[str, int], float] = {}
+
 class NntpClient:
     def __init__(self, host: str, port: int, use_ssl: bool, username: str = "", password: str = "", timeout: float = 20.0, probe_capabilities: bool = True):
         self.host = host
@@ -1967,6 +2445,8 @@ class NntpClient:
         self.probe_capabilities = probe_capabilities
         self._aborted = False
         self._state_lock = threading.RLock()
+        self._selected: tuple[str, dict[str, int | str]] | None = None
+        self.slot: ConnectionSlot | None = None
 
     def __enter__(self):
         self.connect()
@@ -1975,9 +2455,22 @@ class NntpClient:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
-    def connect(self):
+    def connect(self, *, cancel_check=None):
         with self._state_lock:
-            self._aborted = False
+            if cancel_check is None:
+                self._aborted = False
+        if cancel_check is not None:
+            cancel_check()
+        if self.slot is None:
+            return self._open()
+        try:
+            self.slot.take(cancel_check, lambda: self._aborted)
+            return self._open()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self):
         raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
         raw.settimeout(self.timeout)
         try:
@@ -1989,12 +2482,19 @@ class NntpClient:
             if hasattr(socket, "TCP_KEEPCNT"): raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         except OSError:
             pass
-        if self.use_ssl:
-            context = ssl.create_default_context()
-            self.sock = context.wrap_socket(raw, server_hostname=self.host)
-        else:
-            self.sock = raw
-        self.file = self.sock.makefile("rb", buffering=2 * 1024 * 1024)
+        try:
+            with self._state_lock:
+                if self._aborted:
+                    raise BrowseSessionCancelled("Browsing connection cancelled")
+                conn = _shared_ssl_context().wrap_socket(raw, server_hostname=self.host, do_handshake_on_connect=False) if self.use_ssl else raw
+                self.sock = conn
+            if self.use_ssl:
+                conn.do_handshake()
+            self.file = conn.makefile("rb", buffering=2 * 1024 * 1024)
+        except Exception:
+            raw.close()
+            self.close()
+            raise
         code, greeting = self._read_status()
         if code not in (200, 201):
             raise NntpError(f"Server rejected connection: {code} {greeting}")
@@ -2037,6 +2537,8 @@ class NntpClient:
                         sock.close()
                     except Exception:
                         pass
+                if self.slot is not None:
+                    self.slot.release()
 
     def abort(self):
         """Immediately break a blocking NNTP read from another thread.
@@ -2056,7 +2558,13 @@ class NntpClient:
             except Exception:
                 pass
             try:
-                sock.close()
+                if sys.platform == "win32" and isinstance(sock, socket.socket):
+                    # makefile() defers close() while its buffered reader is
+                    # alive. Winsock may leave the other thread in select until
+                    # the native handle is actually closed.
+                    socket.close(sock.detach())
+                else:
+                    sock.close()
             except Exception:
                 pass
 
@@ -2064,13 +2572,14 @@ class NntpClient:
         return bool(self.sock is not None and not self._aborted)
 
     def _send(self, command: str):
-        if not self.sock:
-            raise NntpError("Not connected")
-        self.sock.sendall(command.encode("utf-8") + b"\r\n")
+        sock = self.sock
+        if not sock:
+            raise NntpConnectionLost("Not connected")
+        sock.sendall(command.encode("utf-8") + b"\r\n")
 
     def _readline(self) -> bytes:
         if not self.file:
-            raise NntpError("Not connected")
+            raise NntpConnectionLost("Not connected")
         if self._read_ahead:
             nl = self._read_ahead.find(b"\n")
             if nl >= 0:
@@ -2084,7 +2593,7 @@ class NntpClient:
         else:
             line = self.file.readline()
         if not line:
-            raise NntpError("Connection closed by server")
+            raise NntpConnectionLost("Connection closed by server")
         return line.rstrip(b"\r\n")
 
     def _read_status(self) -> tuple[int, str]:
@@ -2115,8 +2624,45 @@ class NntpClient:
             return code, msg, self._read_multiline()
         return code, msg, []
 
+    def confirm_alive(self, group_name: str, timeout: float) -> None:
+        """Select the group on a reused connection, failing fast if it died while idle.
+
+        The answer is handed to the next group() call, so this adds no round trip.
+        """
+        self.sock.settimeout(timeout)
+        try:
+            self._selected = None
+            selected = self.group(group_name)
+        except (ConnectionError, TimeoutError, ssl.SSLError, OSError) as exc:
+            raise NntpConnectionLost(str(exc) or "Connection closed by server") from exc
+        self.sock.settimeout(self.timeout)
+        self._selected = (group_name, selected)
+
     def group(self, group_name: str) -> dict[str, int | str]:
+        selected, self._selected = self._selected, None
+        if selected and selected[0] == group_name:
+            return selected[1]
         code, msg = self.command(f"GROUP {group_name}")
+        return self._group_reply(code, msg)
+
+    def groups(self, names: list[str]) -> Iterable[tuple[str, dict[str, int | str] | None]]:
+        """Ask about several groups in one trip. A missing group gives None."""
+        self._selected = None
+        self._send("\r\n".join(f"GROUP {name}" for name in names))
+        for name in names:
+            code, msg = self._read_status()
+            try:
+                yield name, self._group_reply(code, msg)
+            except NntpConnectionLost:
+                raise
+            except NntpError:
+                yield name, None
+
+    @staticmethod
+    def _group_reply(code: int, msg: str) -> dict[str, int | str]:
+        if code in (205, 400):
+            # RFC 3977: the server is closing this connection, often for being idle.
+            raise NntpConnectionLost(f"Connection closed by server: {code} {msg}")
         if code != 211:
             raise NntpError(f"Unable to open group: {code} {msg}")
         parts = msg.split()
@@ -2135,7 +2681,7 @@ class NntpClient:
             if len(parts) >= 4:
                 try:
                     high, low = int(parts[1]), int(parts[2])
-                    estimate = max(0, high - low + 1)
+                    estimate = max(0, high - low + 1) if high > 0 else 0
                 except ValueError:
                     estimate = 0
                 groups.append({"name": parts[0], "high": parts[1], "low": parts[2], "status": parts[3], "articles": estimate})
@@ -2144,17 +2690,76 @@ class NntpClient:
     def overview(self, start: int, end: int, *, search_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         if end < start:
             return []
+        server = (self.host, self.port)
         commands = [f"OVER {start}-{end}", f"XOVER {start}-{end}"]
+        if time.monotonic() - _OVER_UNSUPPORTED.get(server, -1e9) < 3600:
+            commands.pop(0)
         last_error = None
         for cmd in commands:
             try:
                 code, msg, lines = self.command_multiline(cmd)
-                if code in (224, 225):
-                    return parse_overview(lines, search_filter=search_filter)
-                last_error = f"{code} {msg}"
-            except Exception as exc:
-                last_error = str(exc)
+            except OSError as exc:
+                if last_error is None:
+                    raise  # a broken connection cannot answer the older command either
+                raise NntpConnectionLost(str(exc) or "Connection closed by server") from exc
+            if code in (224, 225, 420, 423):
+                if cmd.startswith("XOVER") and last_error is not None:
+                    _OVER_UNSUPPORTED[server] = time.monotonic()
+                return parse_overview(lines, search_filter=search_filter) if code in (224, 225) else []
+            # 400 can mean "unknown command" or "goodbye". Only the older command's answer tells.
+            if code == 205 or (code == 400 and cmd.startswith("XOVER")):
+                raise NntpConnectionLost(f"Connection closed by server: {code} {msg}")
+            last_error = f"{code} {msg}"
         raise NntpError(f"Unable to load article overview: {last_error or 'unsupported'}")
+
+    def compressed_overview(self, start: int, end: int, *, search_filter: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """Read the yEnc or binary zlib form of XZVER."""
+        code, _message = self.command(f"XZVER {start}-{end}")
+        if code == 423:
+            return []
+        if code >= 400:
+            return None
+        if code != 224 or self.file is None or self._read_ahead:
+            raise NntpError("Unexpected compressed overview reply")
+        prefix = self.file.read(2)
+        if prefix != b"=y":
+            return self._read_binary_overview(prefix, search_filter)
+        self._read_ahead.extend(prefix)
+        try:
+            payload, metadata = parse_yenc(self._read_multiline())
+        except NntpError:
+            return None
+        if not metadata.get("saw_end"):
+            return None
+        for window in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                inflater = zlib.decompressobj(window)
+                overview = inflater.decompress(payload, 24 * 1024 * 1024)
+            except zlib.error:
+                continue
+            if inflater.eof and not inflater.unused_data:
+                return parse_overview((line.rstrip(b"\r") for line in overview.split(b"\n")), search_filter=search_filter)
+        return None
+
+    def _read_binary_overview(self, prefix: bytes, search_filter: dict[str, Any]) -> list[dict[str, Any]]:
+        # Some providers compress the complete NNTP multiline reply, including
+        # the terminating dot. The zlib EOF marks the end on the wire.
+        if len(prefix) != 2 or prefix[0] & 0x0f != 8 or int.from_bytes(prefix, "big") % 31:
+            raise NntpError("Unrecognized compressed overview format")
+        limit = 24 * 1024 * 1024
+        inflater = zlib.decompressobj()
+        overview = bytearray()
+        chunk = prefix
+        while chunk:
+            overview.extend(inflater.decompress(chunk, limit - len(overview) + 1))
+            if len(overview) > limit or inflater.unconsumed_tail:
+                raise NntpError("Compressed overview exceeds the size limit")
+            if inflater.eof:
+                if inflater.unused_data or (overview != b".\r\n" and not overview.endswith(b"\r\n.\r\n")):
+                    raise NntpError("Invalid compressed overview termination")
+                return parse_overview(overview[:-3].split(b"\r\n"), search_filter=search_filter)
+            chunk = self.file.read1(64 * 1024)
+        raise NntpError("Incomplete compressed overview stream")
 
     def overview_chunked(self, start: int, end: int, *, chunk_size: int = BROWSE_OVERVIEW_CHUNK_HEADERS, search_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """Load a large overview newest-first in bounded NNTP multiline responses."""
@@ -2183,6 +2788,127 @@ class NntpClient:
             if line.startswith(b".."):
                 line = line[1:]
             yield line
+
+    def _archive_probe_lines(self, command: str, wire_limit: int, deadline: float, cancel_check):
+        """Read bounded NNTP reply lines, including the initial status line."""
+        remaining = wire_limit
+        pending = bytearray()
+        sent = False
+        while remaining > 0:
+            cancel_check()
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError('Archive header inspection reached its time limit')
+            if self.sock is None or self.file is None:
+                raise BrowseSessionCancelled('Archive inspection cancelled')
+            self.sock.settimeout(seconds)
+            if not sent:
+                self._send(command)
+                sent = True
+            chunk = self.file.read1(min(remaining, 4096))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            pending.extend(chunk)
+            lines = pending.split(b'\n')
+            pending = lines.pop()
+            for raw in lines:
+                yield raw.rstrip(b'\r')
+
+    def _archive_overview_lines(self, low: int, high: int, wire_limit: int, deadline: float, cancel_check):
+        """Like _archive_probe_lines, using the older XOVER when the provider lacks OVER."""
+        if time.monotonic() - _OVER_UNSUPPORTED.get((self.host, self.port), -1e9) >= 3600:
+            lines = self._archive_probe_lines(f'OVER {low}-{high}', wire_limit, deadline, cancel_check)
+            first = next(lines, b'')
+            if first[:3] in (b'', b'224', b'420', b'423'):
+                yield first
+                yield from lines
+                return
+        yield from self._archive_probe_lines(f'XOVER {low}-{high}', wire_limit, deadline, cancel_check)
+
+    def archive_header_sample(self, article: int, message_id: str, cancel_check) -> bytes:
+        """Verify the segment against the provider before reading a bounded prefix."""
+        deadline = time.monotonic() + 4
+        overview = self._archive_overview_lines(article, article, 8 * 1024, deadline, cancel_check)
+        if not next(overview, b'').startswith(b'224 '):
+            return b''
+        record = parse_overview([next(overview, b'')])
+        if next(overview, b'') != b'.' or len(record) != 1:
+            return b''
+        row = record[0]
+        part = row.get('multipart') or {}
+        if row['article'] != article or normalize_nzb_message_id(row['message_id']) != message_id:
+            return b''
+        if int(part.get('total') or 0) < 2 or part.get('part') != 1 or row['bytes'] <= ARCHIVE_HEADER_WIRE_LIMIT + 16 * 1024:
+            return b''
+        response = self._archive_probe_lines(f'BODY {message_id}', ARCHIVE_HEADER_WIRE_LIMIT, deadline, cancel_check)
+        if not next(response, b'').startswith(b'222 '):
+            raise NntpError('Archive header is unavailable on this provider')
+        decoded = bytearray()
+        meta: dict[str, Any] = {}
+        for line in response:
+            if line == b'.':
+                return b''
+            if line.startswith(b'..'):
+                line = line[1:]
+            control = _control_view(line)
+            if control.lower().startswith(b'=ybegin'):
+                _parse_yenc_begin(control, meta)
+                if meta.get('part') != 1 or int(meta.get('size') or 0) <= ARCHIVE_HEADER_WIRE_LIMIT:
+                    return b''
+            elif control.lower().startswith(b'=ypart'):
+                _parse_yenc_part(control, meta)
+                if not (meta.get('begin') == 1 and ARCHIVE_HEADER_WIRE_LIMIT < int(meta.get('end') or 0) < int(meta.get('size') or 0)):
+                    return b''
+            elif control.lower().startswith(b'=yend'):
+                return b''
+            elif meta.get('begin') == 1 and meta.get('end'):
+                decoded.extend(_decode_yenc_data_line(line))
+        return bytes(decoded)
+
+    def sidecar_sample(self, article: int, message_id: str, filename: str, cancel_check) -> bytes:
+        """Read a strictly bounded single-article sidecar (PAR2/SFV/NFO <= 64 KB)."""
+        deadline = time.monotonic() + 4
+        overview = self._archive_overview_lines(article, article, 8 * 1024, deadline, cancel_check)
+        if not next(overview, b'').startswith(b'224 '):
+            return b''
+        record = parse_overview([next(overview, b'')])
+        if next(overview, b'') != b'.' or len(record) != 1:
+            return b''
+        row = record[0]
+        part = row.get('multipart') or {}
+        if row['article'] != article or normalize_nzb_message_id(row['message_id']) != message_id:
+            return b''
+        extension = str((row.get('media') or {}).get('extension') or '').casefold()
+        if extension not in {'par2', 'sfv', 'nfo', 'txt'} or Path(filename).suffix.casefold() != f'.{extension}':
+            return b''
+        if int(part.get('total') or 1) > 1 or not (0 < int(row['bytes'] or 0) <= ARCHIVE_HEADER_WIRE_LIMIT):
+            return b''
+        response = self._archive_probe_lines(f'BODY {message_id}', ARCHIVE_HEADER_WIRE_LIMIT, deadline, cancel_check)
+        if not next(response, b'').startswith(b'222 '):
+            return b''
+        decoded = bytearray()
+        plain = bytearray()
+        in_yenc = False
+        for line in response:
+            if line == b'.':
+                break
+            if line.startswith(b'..'):
+                line = line[1:]
+            control = _control_view(line)
+            lower = control.lower()
+            if lower.startswith(b'=ybegin'):
+                in_yenc = True
+                continue
+            if lower.startswith((b'=ypart', b'=yend')):
+                if lower.startswith(b'=yend'):
+                    break
+                continue
+            if in_yenc:
+                decoded.extend(_decode_yenc_data_line(line))
+            else:
+                plain.extend(line + b'\n')
+        return bytes(decoded if in_yenc else plain)
 
     def body_control_prefix(self, article: int | str, *, max_bytes: int = NAME_RESOLUTION_PROBE_BYTES, max_lines: int = 80) -> list[bytes]:
         """Read only the beginning of BODY for low-bandwidth metadata inspection.
@@ -2356,13 +3082,199 @@ class NntpClient:
         return results
 
 
+class ConnectionSlotBusy(TimeoutError):
+    """No free connection on this account yet. Trying again later is safe."""
+
+
+SLOT_CLICK, SLOT_WORK, SLOT_SEARCH = 0, 1, 2  # lower goes first
+SLOT_WAIT_SECONDS = {SLOT_CLICK: 15.0, SLOT_WORK: 30.0, SLOT_SEARCH: 30.0}
+
+
+class ConnectionSlot:
+    """One connection's place in its account's limit. Held from connect to close."""
+
+    def __init__(self, budget: "ConnectionBudget", provider: dict[str, Any], rank: int, wait: float | None = None) -> None:
+        self.budget, self.provider, self.rank = budget, dict(provider), rank
+        self.key = _AccountCapacityLimiter._key(provider)
+        self.wait = SLOT_WAIT_SECONDS[rank] if wait is None else wait
+        self.held = False
+        self.idle_since = 0.0
+        self.close_idle = None
+
+    def take(self, cancel_check=None, aborted=None) -> None:
+        self.budget._take(self, cancel_check, aborted)
+
+    def release(self) -> None:
+        self.budget._release(self)
+
+    def set_idle(self, close_idle) -> None:
+        """Let others close this connection when they need its place."""
+        self.budget._set_idle(self, close_idle)
+
+    def set_busy(self, rank: int | None = None) -> bool:
+        """Use an idle connection again. False when background work must leave it for clicks."""
+        return self.budget._set_busy(self, self.rank if rank is None else rank)
+
+    def wanted(self) -> bool:
+        """True when more urgent work is waiting for a connection on this account."""
+        return self.budget._is_wanted(self.key, self.rank)
+
+
+class ConnectionBudget:
+    """Keep all browsing connections of an account within its limit.
+
+    Every connection holds one slot. Background work leaves one slot for clicks,
+    and an idle connection gives its place to whoever needs it. A task that
+    already has a connection must use wait=0, so waiting can never form a circle.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.RLock())
+        self._slots: dict[tuple[Any, ...], set[ConnectionSlot]] = {}
+        self._waiting: dict[tuple[Any, ...], list[int]] = {}
+
+    def slot(self, provider: dict[str, Any], rank: int, wait: float | None = None) -> ConnectionSlot:
+        return ConnectionSlot(self, provider, rank, wait)
+
+    def attach(self, client, slot: ConnectionSlot):
+        if CONNECTION_BUDGET_ENABLED:
+            try:
+                client.slot = slot
+                # Safety net for a connection that is dropped without close().
+                weakref.finalize(client, slot.release).atexit = False
+            except (AttributeError, TypeError):
+                slot.release()
+        return client
+
+    def in_use(self, provider: dict[str, Any]) -> int:
+        with self._cond:
+            return len(self._slots.get(_AccountCapacityLimiter._key(provider), ()))
+
+    @staticmethod
+    def _limit(ceiling: int, rank: int) -> int:
+        return ceiling if rank == SLOT_CLICK else max(1, ceiling - 1)
+
+    def _is_wanted(self, key, rank: int) -> bool:
+        with self._cond:
+            return any(other < rank for other in self._waiting.get(key, ()))
+
+    def _claim(self, slot: ConnectionSlot, ceiling: int):
+        """Return (taken, idle connection to close). Caller holds the lock."""
+        if slot.held:
+            return True, None
+        if any(other < slot.rank for other in self._waiting.get(slot.key, ())):
+            return False, None
+        slots = self._slots.get(slot.key, set())
+        busy = sum(1 for other in slots if other.close_idle is None)
+        if busy >= self._limit(ceiling, slot.rank):
+            return False, None
+        if len(slots) < ceiling:
+            slot.held = True
+            self._slots.setdefault(slot.key, set()).add(slot)
+            return True, None
+        victim = max((other for other in slots if other.close_idle is not None),
+                     key=lambda other: (other.rank, -other.idle_since), default=None)
+        if victim is None:
+            return False, None
+        close_idle, victim.close_idle = victim.close_idle, None
+        return False, close_idle
+
+    def try_take(self, slot: ConnectionSlot) -> bool:
+        """Take a slot without waiting."""
+        if not CONNECTION_BUDGET_ENABLED:
+            return True
+        while True:
+            ceiling = _ACCOUNT_CAPACITY._ceiling(slot.provider)
+            with self._cond:
+                taken, close_idle = self._claim(slot, ceiling)
+            if taken:
+                return True
+            if close_idle is None:
+                return False
+            close_idle()
+
+    @contextmanager
+    def waiting(self, slot: ConnectionSlot):
+        """Show that this slot is being waited for, so less urgent work steps aside."""
+        with self._cond:
+            self._waiting.setdefault(slot.key, []).append(slot.rank)
+        try:
+            yield
+        finally:
+            with self._cond:
+                ranks = self._waiting[slot.key]
+                ranks.remove(slot.rank)
+                if not ranks:
+                    self._waiting.pop(slot.key, None)
+                self._cond.notify_all()
+
+    def _take(self, slot: ConnectionSlot, cancel_check=None, aborted=None) -> None:
+        if not CONNECTION_BUDGET_ENABLED or self.try_take(slot):
+            return
+        deadline = time.monotonic() + slot.wait
+        with self.waiting(slot):
+            while True:
+                if cancel_check is not None:
+                    cancel_check()
+                if aborted is not None and aborted():
+                    raise BrowseSessionCancelled("Browsing connection cancelled")
+                if self.try_take(slot):
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ConnectionSlotBusy("Provider interactive connection pool busy")
+                with self._cond:
+                    self._cond.wait(min(0.05, remaining))
+
+    def _release(self, slot: ConnectionSlot) -> None:
+        with self._cond:
+            if not slot.held:
+                return
+            slot.held, slot.close_idle = False, None
+            slots = self._slots.get(slot.key)
+            if slots is not None:
+                slots.discard(slot)
+                if not slots:
+                    self._slots.pop(slot.key, None)
+            self._cond.notify_all()
+
+    def _set_idle(self, slot: ConnectionSlot, close_idle) -> None:
+        with self._cond:
+            if slot.held:
+                slot.close_idle, slot.idle_since = close_idle, time.monotonic()
+                self._cond.notify_all()
+
+    def _set_busy(self, slot: ConnectionSlot, rank: int) -> bool:
+        if not CONNECTION_BUDGET_ENABLED or not slot.held:
+            return True
+        ceiling = _ACCOUNT_CAPACITY._ceiling(slot.provider)
+        with self._cond:
+            others = sum(1 for other in self._slots.get(slot.key, ()) if other is not slot and other.close_idle is None)
+            if rank != SLOT_CLICK and (others >= self._limit(ceiling, rank) or self._is_wanted(slot.key, rank)):
+                return False
+            slot.rank, slot.close_idle = rank, None
+            return True
+
+
+CONNECTION_BUDGET = ConnectionBudget()
+
+
+def browse_client(provider: dict[str, Any], rank: int = SLOT_CLICK, *, wait: float | None = None,
+                  slot: ConnectionSlot | None = None, cls=None, **options) -> NntpClient:
+    """Make a browsing connection that counts toward the account's limit."""
+    client = (cls or NntpClient)(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""),
+                                 unprotect_secret(provider.get("password_protected", "")), **options)
+    return CONNECTION_BUDGET.attach(client, slot or CONNECTION_BUDGET.slot(provider, rank, wait))
+
+
 class BrowseHeaderClientPool:
     """Small warm NNTP pool dedicated to interactive header browsing.
 
     Page loads used to reconnect/authenticate/select the group for every request.
     Two short-lived pooled connections remove that setup latency while still
     leaving the overwhelming majority of a high-connection account available to
-    previews/downloads. Idle sessions are closed automatically after ten seconds.
+    previews/downloads. Idle sessions close after a minute, or after ten seconds on
+    accounts with few connections.
     """
     def __init__(self, max_per_provider: int = BROWSE_HEADER_POOL_SIZE):
         self.max_per_provider = max(1, int(max_per_provider))
@@ -2393,19 +3305,40 @@ class BrowseHeaderClientPool:
             if not pool: self.pools.pop(key, None)
             self.cond.notify_all()
 
+    def retire_provider(self, provider_id: str, *, account_key: tuple[Any, ...] | None = None, provider_ids: set[str] | None = None) -> None:
+        ids = set(provider_ids or ())
+        if provider_id:
+            ids.add(str(provider_id))
+        with self.cond:
+            retired = []
+            for key in list(self.pools):
+                key_account = (str(key[1]).casefold(), int(key[2]), bool(key[3]), str(key[4]).casefold())
+                if str(key[0]) not in ids and (account_key is None or key_account != account_key):
+                    continue
+                for holder in self.pools.pop(key):
+                    holder['retired'] = True
+                    retired.append((key, holder, bool(holder.get('busy'))))
+            self.cond.notify_all()
+        for key, holder, busy in retired:
+            if client := holder.get('client'):
+                client.abort()
+            if not busy:
+                self._close_holder(key, holder)
+
     def _arm_idle_close(self, key: tuple[Any, ...], holder: dict[str, Any]) -> None:
         old = holder.pop("idle_timer", None)
         if old is not None:
             try: old.cancel()
             except Exception: pass
         marker = object(); holder["idle_marker"] = marker
+        seconds = float(holder.get("idle_seconds", BROWSE_HEADER_IDLE_CLOSE_SECONDS))
         def expire() -> None:
             client = None
             with self.cond:
                 if holder.get("busy") or holder.get("idle_marker") is not marker:
                     return
                 idle = time.monotonic() - float(holder.get("last_used", 0.0))
-                if idle < BROWSE_HEADER_IDLE_CLOSE_SECONDS - 0.05:
+                if idle < seconds - 0.05:
                     return
                 holder["closed"] = True; holder["idle_timer"] = None; holder["idle_marker"] = None
                 client = holder.get("client"); holder["client"] = None
@@ -2417,62 +3350,183 @@ class BrowseHeaderClientPool:
                 if client: client.close()
             except Exception:
                 pass
-        timer = threading.Timer(BROWSE_HEADER_IDLE_CLOSE_SECONDS, expire)
+        timer = threading.Timer(seconds, expire)
         timer.daemon = True; holder["idle_timer"] = timer; timer.start()
 
-    def acquire(self, provider: dict[str, Any], group: str) -> tuple[tuple[Any, ...], dict[str, Any], NntpClient]:
+    def acquire(self, provider: dict[str, Any], group: str, cancel_check=None, tracking=None, rank: int = SLOT_CLICK) -> tuple[tuple[Any, ...], dict[str, Any], NntpClient]:
+        slot = CONNECTION_BUDGET.slot(provider, rank)
+        try:
+            with ExitStack() as queue:
+                key, holder, create = self._find(provider, cancel_check, slot, queue)
+            if not create:
+                slot.release()
+            return self._ready(key, holder, create, provider, group, cancel_check, tracking, slot)
+        except BaseException:
+            slot.release()
+            raise
+
+    def _find(self, provider, cancel_check, slot, queue):
+        """Choose a warm connection, or a place for a new one. Waits its turn."""
+        queued = False
         key = self.key(provider); create = False; holder = None
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + slot.wait
         while holder is None:
+            if cancel_check is not None:
+                cancel_check()
+            # Outside the pool lock: this may close an idle connection of this pool.
+            with self.cond:
+                idle = any(not item.get("busy") and item.get("client") for item in self.pools.get(key, ()))
+                room = len(self.pools.get(key, ())) < self.max_per_provider
+            if room and not idle:
+                CONNECTION_BUDGET.try_take(slot)
             with self.cond:
                 pool = self.pools.setdefault(key, [])
                 for item in pool:
                     if not item.get("busy") and not item.get("closed") and item.get("client"):
+                        own = getattr(item["client"], "slot", None)
+                        if own is not None and not own.set_busy(slot.rank):
+                            continue
                         holder = item; holder["busy"] = True
                         timer = holder.pop("idle_timer", None); holder["idle_marker"] = None
                         if timer is not None:
                             try: timer.cancel()
                             except Exception: pass
                         break
-                if holder is None and len(pool) < self.max_per_provider:
+                if holder is None and len(pool) < self.max_per_provider and (slot.held or not CONNECTION_BUDGET_ENABLED):
                     holder = {"busy": True, "closed": False, "client": None, "group": "", "last_used": time.monotonic()}
                     pool.append(holder); create = True
                 elif holder is None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Timed out waiting for an interactive NNTP header connection")
-                    self.cond.wait(timeout=min(0.25, remaining))
+                    if not queued:
+                        queued = True
+                        queue.enter_context(CONNECTION_BUDGET.waiting(slot))
+                    self.cond.wait(timeout=min(0.05, remaining))
+        return key, holder, create
+
+    def _ready(self, key, holder, create, provider, group, cancel_check, tracking, slot):
+        def track(client: NntpClient) -> NntpClient:
+            if cancel_check is not None:
+                tracking.enter_context(cancel_check.track(client))
+            return client
         try:
-            if create:
-                password = unprotect_secret(provider.get("password_protected", ""))
-                client = NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""), password, timeout=15.0, probe_capabilities=False)
-                client.connect(); holder["client"] = client
-            client = holder["client"]
+            client = None
+            if not create:
+                client = track(holder["client"])
+                idle = time.monotonic() - float(holder.get("last_used", 0.0))
+                try:
+                    if group:
+                        client.confirm_alive(group, 4.0 if idle > 5 else client.timeout)
+                except NntpConnectionLost:
+                    # Nothing was read yet, so one fresh connection can take over.
+                    if cancel_check is not None:
+                        cancel_check()
+                    if holder.get('retired'):
+                        raise BrowseSessionCancelled('Provider connection was replaced')
+                    client.close()
+                    client = None
+            if client is None:
+                client = browse_client(provider, slot=slot, timeout=15.0, probe_capabilities=False)
+                holder["client"] = client
+                track(client).connect(cancel_check=cancel_check)
+            if holder.get('retired'):
+                raise BrowseSessionCancelled('Provider connection was replaced')
             holder["last_used"] = time.monotonic()
+            small = max(1, int(provider.get("connections", 20) or 20)) < 8
+            holder["idle_seconds"] = BROWSE_HEADER_IDLE_CLOSE_SMALL_ACCOUNT_SECONDS if small else BROWSE_HEADER_IDLE_CLOSE_SECONDS
             return key, holder, client
         except Exception:
+            if tracking is not None:
+                tracking.close()
             self._close_holder(key, holder)
+            if cancel_check is not None:
+                cancel_check()
             raise
 
     def release(self, key: tuple[Any, ...], holder: dict[str, Any], healthy: bool = True) -> None:
-        if not healthy:
+        if not healthy or holder.get('retired'):
             self._close_holder(key, holder); return
         with self.cond:
             holder["busy"] = False; holder["last_used"] = time.monotonic(); self.cond.notify_all()
+            slot = getattr(holder["client"], "slot", None)
+            if slot is not None:
+                slot.set_idle(lambda: self._close_idle(key, holder))
         self._arm_idle_close(key, holder)
 
-    def lease(self, provider: dict[str, Any], group: str):
-        pool = self
-        class Lease:
-            def __enter__(self_nonlocal):
-                self_nonlocal.key, self_nonlocal.holder, self_nonlocal.client = pool.acquire(provider, group)
-                return self_nonlocal.client
-            def __exit__(self_nonlocal, exc_type, exc, tb):
-                pool.release(self_nonlocal.key, self_nonlocal.holder, healthy=exc_type is None)
-                return False
-        return Lease()
+    def _close_idle(self, key: tuple[Any, ...], holder: dict[str, Any]) -> None:
+        """Close an idle connection because its place is needed elsewhere."""
+        with self.cond:
+            if holder.get("busy") or holder not in self.pools.get(key, ()):
+                return
+            holder["busy"] = True
+        self._close_holder(key, holder)
+
+    @contextmanager
+    def lease(self, provider: dict[str, Any], group: str, cancel_check=None, rank: int = SLOT_CLICK):
+        with ExitStack() as tracking:
+            key, holder, client = self.acquire(provider, group, cancel_check, tracking, rank)
+            healthy = False
+            try:
+                yield client
+                with _BROWSE_SESSION_LOCK:
+                    if cancel_check is not None:
+                        cancel_check()
+                    tracking.close()
+                    healthy = client.is_connected()
+            except Exception:
+                if cancel_check is not None:
+                    cancel_check()
+                raise
+            finally:
+                tracking.close()
+                self.release(key, holder, healthy=healthy)
 
 BROWSE_HEADER_POOL = BrowseHeaderClientPool()
+
+def _part_may_fit_size(subject: str, multipart: dict[str, int] | None, size: int, min_bytes: int, max_bytes: int) -> bool:
+    """Size filters describe the whole post, but the provider lists its parts.
+
+    All yEnc parts except the last are the same size, so one of them estimates the
+    post. The last part says nothing and is kept until the parts are grouped.
+    """
+    total = int((multipart or {}).get("total", 0) or 0)
+    if total <= 1 or "yenc" not in subject.casefold():
+        return not (min_bytes and size < min_bytes) and not (max_bytes and size > max_bytes)
+    if int(multipart.get("part", 0) or 0) == total:
+        return True
+    if min_bytes and size * total * 1.1 < min_bytes:
+        return False
+    return not (max_bytes and size * (total - 1) * 0.9 > max_bytes)
+
+
+def _post_fits_size(post: dict[str, Any], min_bytes: int, max_bytes: int) -> bool:
+    """Check a grouped post, estimating the size of one with missing parts."""
+    if not (min_bytes or max_bytes):
+        return True
+    size = max(0, int(post.get("bytes", 0) or 0))
+    count, total = int(post.get("segment_count", 1) or 1), int(post.get("segment_total", 1) or 1)
+    if total > count:
+        parts = [int(x.get("part", 0) or 0) for x in (post.get("segments") or []) if isinstance(x, dict)]
+        if parts == [total]:
+            return False  # Only the short last part is known, so its post was filtered out or is unknown.
+        size = size * total // max(1, count)
+    return not (min_bytes and size < min_bytes) and not (max_bytes and size > max_bytes)
+
+
+def _overview_text(raw: bytes) -> str:
+    """Read a header line as UTF-8, or field by field as Windows-1252 when it is not."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        fields = []
+        for field in raw.split(b"\t"):
+            try:
+                fields.append(field.decode("utf-8"))
+            except UnicodeDecodeError:
+                fields.append(field.decode("cp1252", errors="replace"))
+        return "\t".join(fields)
+
 
 def parse_overview(lines: Iterable[bytes], *, search_filter: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Decode headers, optionally skipping obvious nonmatches before media detection.
@@ -2483,12 +3537,14 @@ def parse_overview(lines: Iterable[bytes], *, search_filter: dict[str, Any] | No
     """
     result = []
     criteria = search_filter or {}
+    images_only = criteria.get("images_only", False)
     query = str(criteria.get("query") or "").strip().casefold()
     poster = str(criteria.get("poster") or "").strip().casefold()
     min_bytes = max(0, int(criteria.get("min_bytes", 0) or 0))
     max_bytes = max(0, int(criteria.get("max_bytes", 0) or 0))
+    dates = criteria.get("dates")
     for raw in lines:
-        cols = raw.decode("utf-8", errors="replace").split("\t")
+        cols = _overview_text(raw).split("\t")
         if len(cols) < 5:
             continue
         try:
@@ -2508,14 +3564,24 @@ def parse_overview(lines: Iterable[bytes], *, search_filter: dict[str, Any] | No
             continue
         if poster and poster not in sender.casefold():
             continue
-        if min_bytes and bytes_count < min_bytes: continue
+        if dates is not None and len(dates) < 4000:
+            dates.append(date)
+        # One part larger than the limit already makes the post too large.
         if max_bytes and bytes_count > max_bytes: continue
+        mp = None
+        if min_bytes or max_bytes:
+            if "yenc" in subject.casefold():
+                mp = multipart_info(subject)
+            if not _part_may_fit_size(subject, mp, bytes_count, min_bytes, max_bytes): continue
         try:
             lines_count = int(re.sub(r"\D", "", cols[7])) if len(cols) > 7 else 0
         except ValueError:
             lines_count = 0
         media = detect_media(subject)
-        mp = multipart_info(subject)
+        if images_only and (media or {}).get("kind") != "image":
+            continue
+        if mp is None:
+            mp = multipart_info(subject)
         result.append({
             "article": article_no,
             "subject": subject,
@@ -2533,7 +3599,7 @@ def parse_overview(lines: Iterable[bytes], *, search_filter: dict[str, Any] | No
 MEDIA_RE = re.compile(r'''(?i)(?:["']([^"'\r\n]+?\.(?:jpe?g|png|gif|webp|bmp|mp4|m4v|webm|mov|avi|mkv|mpeg|mpg|wmv|m2ts|mts|ts|flv|3gp|vob))["']|([^\s"'<>|]+?\.(?:jpe?g|png|gif|webp|bmp|mp4|m4v|webm|mov|avi|mkv|mpeg|mpg|wmv|m2ts|mts|ts|flv|3gp|vob)))''')
 BINARY_FILE_RE = re.compile(r'''(?i)(?:["']([^"'\r\n]+?\.[a-z0-9]{1,8})["']|([^\s"'<>|]+?\.[a-z0-9]{1,8}))''')
 COMMON_BINARY_EXTS = {
-    'rar','zip','7z','par2','nzb','iso','img','bin','cue','tar','gz','bz2','xz','tgz','tbz','txz',
+    'rar','zip','7z','par2','sfv','nfo','nzb','iso','img','bin','cue','tar','gz','bz2','xz','tgz','tbz','txz',
     'pdf','epub','mobi','azw','azw3','cbz','cbr','doc','docx','xls','xlsx','ppt','pptx','txt',
     'mp3','flac','wav','aac','m4a','ogg','opus','exe','msi','apk','dmg','pkg','deb','rpm'
 }
@@ -2813,7 +3879,7 @@ def _grouped_article(items: list[dict[str, Any]], *, opaque: bool = False) -> di
 def group_articles(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     opaque_signatures = _opaque_multipart_signatures(articles)
     opaque_buckets: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    named_buckets: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    named_buckets: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     singles: list[dict[str, Any]] = []
     consumed: set[int] = set()
 
@@ -2824,13 +3890,17 @@ def group_articles(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if mp and sig in opaque_signatures:
             opaque_buckets.setdefault(sig, []).append(article)
         elif mp and media:
-            named_buckets.setdefault((normalize_subject(article["subject"]), int((mp or {}).get("total", 1) or 1)), []).append(article)
+            poster = str(article.get("from") or "").strip().casefold()
+            key = (poster, normalize_subject(article["subject"]), int(mp.get("total", 1) or 1))
+            named_buckets.setdefault(key, []).append(article)
         else:
             singles.append(article)
 
     output: list[dict[str, Any]] = []
     for items in named_buckets.values():
-        output.append(_grouped_article(items, opaque=False))
+        parts = {int(item["multipart"].get("part", 0) or 0) for item in items}
+        for stream in _partition_opaque_multipart(items) if len(parts) != len(items) else [items]:
+            output.append(_grouped_article(stream, opaque=False))
         consumed.update(int(x.get("article", 0) or 0) for x in items)
     for items in opaque_buckets.values():
         for stream in _partition_opaque_multipart(items):
@@ -2875,9 +3945,7 @@ def group_articles(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _smart_binary_expansion_headers(raw_articles: list[dict[str, Any]], cap: int = 12000) -> int:
     """Estimate how many older headers are needed to finish an opaque yEnc stream.
 
-    This is header-only work: no BODY data is downloaded.  It is intentionally used only
-    by All Posts/Packages browsing so visual media browsing keeps its normal lightweight
-    page fetch.
+    This is header-only work used by the Browse catalogue and other smart binary callers.
     """
     opaque = _opaque_multipart_signatures(raw_articles)
     buckets: list[tuple[int, list[dict[str, Any]]]] = []
@@ -3077,12 +4145,16 @@ def retrieve_segment_body(client: NntpClient, segment: dict[str, Any]) -> list[b
     if article is not None and str(article).strip():
         try:
             return client.body(int(article))
+        except (NntpConnectionLost, OSError):
+            raise  # a lost connection says nothing about the article
         except Exception as exc:
             first_error = exc
     message_id = str(segment.get("message_id", "") or "").strip()
     if message_id:
         try:
             return client.body(message_id)
+        except (NntpConnectionLost, OSError):
+            raise
         except Exception as exc:
             if first_error:
                 raise NntpError(f"Article body unavailable by number or Message-ID: {first_error}; {exc}")
@@ -3111,6 +4183,8 @@ def retrieve_segment_body_iter(client: NntpClient, segment: dict[str, Any]):
                 yielded = True
                 yield line
             return
+        except (NntpConnectionLost, OSError):
+            raise  # a lost connection says nothing about the article
         except Exception as exc:
             if yielded:
                 raise
@@ -3119,6 +4193,8 @@ def retrieve_segment_body_iter(client: NntpClient, segment: dict[str, Any]):
         try:
             yield from client.body_iter(message_id)
             return
+        except (NntpConnectionLost, OSError):
+            raise
         except Exception as exc:
             if first_error:
                 raise NntpError(f"Article body unavailable by number or Message-ID: {first_error}; {exc}")
@@ -3199,14 +4275,49 @@ def _load_name_resolution_cache() -> dict[str, dict[str, Any]]:
             _NAME_RESOLUTION_CACHE = {str(k): dict(v) for k, v in (source or {}).items() if isinstance(v, dict)}
         return _NAME_RESOLUTION_CACHE
 
-def _save_name_resolution_cache_locked() -> None:
-    cache = _load_name_resolution_cache()
-    cutoff = time.time() - 180 * 24 * 60 * 60
-    compact = [(k, v) for k, v in cache.items() if float(v.get("ts", 0) or 0) >= cutoff]
-    compact.sort(key=lambda kv: float(kv[1].get("ts", 0) or 0), reverse=True)
-    entries = dict(compact[:12000])
-    cache.clear(); cache.update(entries)
-    json_write(NAME_RESOLUTION_CACHE_FILE, {"version": 1, "entries": entries})
+NAME_RESOLUTION_SAVE_SECONDS = 10.0
+_NAME_RESOLUTION_SAVE_LOCK = threading.Lock()
+_NAME_RESOLUTION_SAVE_TIMER: threading.Timer | None = None
+_NAME_RESOLUTION_DIRTY = False
+
+
+def _schedule_name_resolution_save_locked() -> None:
+    global _NAME_RESOLUTION_DIRTY, _NAME_RESOLUTION_SAVE_TIMER
+    _NAME_RESOLUTION_DIRTY = True
+    if _NAME_RESOLUTION_SAVE_TIMER is None:
+        _NAME_RESOLUTION_SAVE_TIMER = threading.Timer(NAME_RESOLUTION_SAVE_SECONDS, _save_name_resolution_cache)
+        _NAME_RESOLUTION_SAVE_TIMER.daemon = True
+        _NAME_RESOLUTION_SAVE_TIMER.start()
+
+
+def _save_name_resolution_cache() -> None:
+    """Write found names to disk if any are new. Runs on a timer and at exit."""
+    global _NAME_RESOLUTION_DIRTY, _NAME_RESOLUTION_SAVE_TIMER
+    with _NAME_RESOLUTION_SAVE_LOCK:
+        with _NAME_RESOLUTION_CACHE_LOCK:
+            if _NAME_RESOLUTION_SAVE_TIMER is not None:
+                _NAME_RESOLUTION_SAVE_TIMER.cancel()
+                _NAME_RESOLUTION_SAVE_TIMER = None
+            if not _NAME_RESOLUTION_DIRTY:
+                return
+            _NAME_RESOLUTION_DIRTY = False
+            cache = _load_name_resolution_cache()
+            cutoff = time.time() - 180 * 24 * 60 * 60
+            compact = [(k, v) for k, v in cache.items() if float(v.get("ts", 0) or 0) >= cutoff]
+            compact.sort(key=lambda kv: float(kv[1].get("ts", 0) or 0), reverse=True)
+            entries = compact[:12000]
+            cache.clear(); cache.update(entries)
+        try:
+            # Entries are replaced, never edited, so they can be written unlocked.
+            # Short pieces let other threads run between them.
+            pieces = [json.dumps(dict(entries[i:i + 250]), ensure_ascii=False, separators=(",", ":"))[1:-1]
+                      for i in range(0, len(entries), 250)]
+            _atomic_text_write(NAME_RESOLUTION_CACHE_FILE, '{"version":1,"entries":{' + ",".join(pieces) + "}}")
+        except OSError as exc:
+            DIAGNOSTICS.event("warning", "name-resolution", f"Found names could not be saved yet: {exc}")
+            with _NAME_RESOLUTION_CACHE_LOCK:
+                _schedule_name_resolution_save_locked()
+
 
 def _name_resolution_lookup(provider_id: str, group: str, article: dict[str, Any]) -> dict[str, Any] | None:
     cache = _load_name_resolution_cache()
@@ -3231,7 +4342,7 @@ def _store_name_resolution_entries(entries: list[tuple[str, dict[str, Any]]]) ->
     with _NAME_RESOLUTION_CACHE_LOCK:
         for key, entry in entries:
             cache[key] = dict(entry)
-        _save_name_resolution_cache_locked()
+        _schedule_name_resolution_save_locked()
 
 def _apply_cached_name_resolutions(provider_id: str, group: str, articles: list[dict[str, Any]]) -> int:
     applied = 0
@@ -3386,17 +4497,61 @@ def _parse_sfv_filenames(data: bytes) -> list[str]:
             names.append(name[:512])
     return names[:250]
 
+def _normalize_archive_entry_path(raw: bytes | str, preferred_encoding: str = "utf-8") -> str:
+    if isinstance(raw, (bytes, bytearray)):
+        raw_bytes = bytes(raw).split(b"\x00", 1)[0]
+        text = ""
+        encodings = [preferred_encoding] if preferred_encoding else []
+        for enc in ("utf-8", "cp1252", "cp437", "latin-1"):
+            if enc not in encodings:
+                encodings.append(enc)
+        for enc in encodings:
+            try:
+                text = raw_bytes.decode(enc).strip()
+                break
+            except UnicodeDecodeError:
+                text = ""
+    else:
+        text = str(raw or "").strip()
+    parts = []
+    for seg in text.replace("\\", "/").split("/"):
+        cleaned = "".join(ch for ch in seg if ord(ch) >= 32 and ch not in "\x7f").strip()
+        if not cleaned or cleaned in {".", ".."}:
+            continue
+        parts.append(cleaned)
+    return "/".join(parts)[:512]
+
+
+def _dos_datetime_iso(dos_time: int, dos_date: int) -> str:
+    if not dos_date:
+        return ""
+    year = ((int(dos_date) >> 9) & 0x7F) + 1980
+    month = (int(dos_date) >> 5) & 0x0F
+    day = int(dos_date) & 0x1F
+    hour = (int(dos_time) >> 11) & 0x1F
+    minute = (int(dos_time) >> 5) & 0x3F
+    second = min(59, (int(dos_time) & 0x1F) * 2)
+    try:
+        return datetime(year, month, day, hour, minute, second).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+def _archive_entry_record(path: str, size: int | None = None, mtime: str = "", encrypted: bool = False) -> dict[str, Any]:
+    basename = path.split("/")[-1] if path else ""
+    return {
+        "path": path,
+        "name": basename,
+        "size": int(size) if isinstance(size, int) and size >= 0 else None,
+        "mtime": mtime,
+        "encrypted": bool(encrypted),
+    }
+
+
 def _decode_archive_name(raw: bytes) -> str:
-    raw = bytes(raw or b"").split(b"\x00", 1)[0]
-    for encoding in ("utf-8", "cp1252", "latin-1"):
-        try:
-            text = raw.decode(encoding).strip()
-            break
-        except UnicodeDecodeError:
-            text = ""
-    text = text.replace("\\", "/").split("/")[-1]
-    text = "".join(ch for ch in text if ord(ch) >= 32 and ch not in "\x7f")
-    return text[:512]
+    path = _normalize_archive_entry_path(raw)
+    return path.split("/")[-1][:512] if path else ""
+
 
 def _read_rar_vint(data: bytes, pos: int, limit: int) -> tuple[int, int] | None:
     value = 0
@@ -3412,14 +4567,17 @@ def _read_rar_vint(data: bytes, pos: int, limit: int) -> tuple[int, int] | None:
         shift += 7
     return None
 
-def _parse_rar4_prefix_filenames(data: bytes) -> list[str]:
+
+def _inspect_rar4_prefix(data: bytes) -> dict[str, Any]:
     signature = b"Rar!\x1a\x07\x00"
     start = data.find(signature)
     if start < 0:
-        return []
+        return {"names": [], "entries": [], "source": "", "coverage": "unavailable", "encrypted": False, "reason": ""}
     pos = start + len(signature)
-    names: list[str] = []
-    while pos + 7 <= len(data) and len(names) < 24:
+    entries: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    reached_end = False
+    while pos + 7 <= len(data) and len(entries) < 100:
         try:
             head_type = data[pos + 2]
             flags = struct.unpack_from("<H", data, pos + 3)[0]
@@ -3428,41 +4586,100 @@ def _parse_rar4_prefix_filenames(data: bytes) -> list[str]:
             break
         if head_size < 7 or pos + head_size > len(data):
             break
+        if head_type == 0x73 and (flags & 0x0080):
+            return {
+                "names": [],
+                "entries": [],
+                "source": "RAR header",
+                "coverage": "password_required",
+                "encrypted": True,
+                "reason": "RAR headers are encrypted. Enter the archive password when extracting.",
+            }
+        if head_type == 0x7B:
+            reached_end = True
+            break
         add_size = 0
-        if flags & 0x8000 and pos + 11 <= len(data):
+        if (flags & 0x8000 or head_type == 0x74) and pos + 11 <= len(data):
             try:
                 add_size = int(struct.unpack_from("<I", data, pos + 7)[0])
             except struct.error:
                 add_size = 0
         if head_type == 0x74 and pos + 32 <= len(data):
             try:
+                unp_size = int(struct.unpack_from("<I", data, pos + 11)[0])
+                ftime = int(struct.unpack_from("<I", data, pos + 20)[0])
                 name_size = int(struct.unpack_from("<H", data, pos + 26)[0])
             except struct.error:
+                unp_size = 0
+                ftime = 0
                 name_size = 0
-            name_pos = pos + 32 + (8 if flags & 0x0100 else 0)
+            extra_offset = 0
+            if flags & 0x0100 and pos + 40 <= len(data):
+                extra_offset = 8
+                try:
+                    high_pack = int(struct.unpack_from("<I", data, pos + 32)[0])
+                    high_unp = int(struct.unpack_from("<I", data, pos + 36)[0])
+                    add_size |= high_pack << 32
+                    unp_size |= high_unp << 32
+                except struct.error:
+                    pass
+            is_dir = (flags & 0x00E0) == 0x00E0
+            name_pos = pos + 32 + extra_offset
             name_end = min(pos + head_size, name_pos + max(0, name_size))
-            if name_size and name_pos < name_end <= len(data):
-                name = _decode_archive_name(data[name_pos:name_end])
-                if name and name not in names:
-                    names.append(name)
-            # The first file header is enough to identify almost every release;
-            # its payload usually starts immediately afterwards and is huge.
-            if names:
-                break
+            if not is_dir and name_size and name_pos < name_end <= len(data):
+                path = _normalize_archive_entry_path(data[name_pos:name_end])
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    mtime = _dos_datetime_iso(ftime & 0xFFFF, (ftime >> 16) & 0xFFFF)
+                    entries.append(_archive_entry_record(path, unp_size, mtime, bool(flags & 0x0004)))
         step = head_size + max(0, add_size)
         if step <= 0:
             break
         pos += step
-    return names
+    names = list(dict.fromkeys(entry["name"] for entry in entries if entry.get("name")))
+    encrypted = any(entry.get("encrypted") for entry in entries)
+    coverage = "complete" if (reached_end and entries) else ("partial" if entries else "unavailable")
+    return {
+        "names": names,
+        "entries": entries,
+        "source": "RAR header",
+        "coverage": coverage,
+        "encrypted": encrypted,
+        "reason": "" if entries else "No file list was found within the header sample.",
+    }
 
-def _parse_rar5_prefix_filenames(data: bytes) -> list[str]:
+
+def _rar5_extra_is_encrypted(extra: bytes) -> bool:
+    pos = 0
+    limit = len(extra)
+    while pos < limit:
+        rs = _read_rar_vint(extra, pos, limit)
+        if not rs:
+            break
+        rec_size, pos = rs
+        rec_end = pos + rec_size
+        if rec_size <= 0 or rec_end > limit:
+            break
+        rt = _read_rar_vint(extra, pos, rec_end)
+        if not rt:
+            break
+        rec_type, _ = rt
+        if rec_type == 0x01:
+            return True
+        pos = rec_end
+    return False
+
+
+def _inspect_rar5_prefix(data: bytes) -> dict[str, Any]:
     signature = b"Rar!\x1a\x07\x01\x00"
     start = data.find(signature)
     if start < 0:
-        return []
+        return {"names": [], "entries": [], "source": "", "coverage": "unavailable", "encrypted": False, "reason": ""}
     pos = start + len(signature)
-    names: list[str] = []
-    while pos + 6 <= len(data) and len(names) < 24:
+    entries: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    reached_end = False
+    while pos + 6 <= len(data) and len(entries) < 100:
         block_start = pos
         pos += 4  # header CRC32
         hv = _read_rar_vint(data, pos, len(data))
@@ -3493,52 +4710,142 @@ def _parse_rar5_prefix_filenames(data: bytes) -> list[str]:
             if not dv:
                 break
             data_size, pos = dv
-        if header_type == 2:  # file header
-            for _ in range(3):
+        if header_type == 4:
+            return {
+                "names": [],
+                "entries": [],
+                "source": "RAR5 header",
+                "coverage": "password_required",
+                "encrypted": True,
+                "reason": "RAR5 archive headers are encrypted. Enter the archive password when extracting.",
+            }
+        if header_type == 5:
+            reached_end = True
+            break
+        if header_type == 2:
+            file_flags = 0
+            unpacked_size = 0
+            ok = True
+            for idx in range(3):
                 vv = _read_rar_vint(data, pos, header_end)
                 if not vv:
-                    return names
+                    ok = False
+                    break
                 value, pos = vv
-                if _ == 0:
+                if idx == 0:
                     file_flags = value
+                elif idx == 1:
+                    unpacked_size = value
+            if not ok:
+                break
+            mtime = ""
             if file_flags & 0x0002:
+                if pos + 4 > header_end:
+                    break
+                mtime_ts = int(struct.unpack_from("<I", data, pos)[0])
                 pos += 4
+                try:
+                    mtime = datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M")
+                except (OSError, OverflowError, ValueError):
+                    mtime = ""
             if file_flags & 0x0004:
                 pos += 4
             cv = _read_rar_vint(data, pos, header_end)
             if not cv:
-                return names
+                break
             _, pos = cv
             ov = _read_rar_vint(data, pos, header_end)
             if not ov:
-                return names
+                break
             _, pos = ov
             nv = _read_rar_vint(data, pos, header_end)
             if not nv:
-                return names
-            name_size, pos = nv
-            if 0 < name_size <= 4096 and pos + name_size <= header_end:
-                name = _decode_archive_name(data[pos:pos + name_size])
-                if name and name not in names:
-                    names.append(name)
-            if names:
                 break
+            name_size, pos = nv
+            is_dir = bool(file_flags & 0x0001)
+            if not is_dir and 0 < name_size <= 4096 and pos + name_size <= header_end:
+                path = _normalize_archive_entry_path(data[pos:pos + name_size], "utf-8")
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    extra_start = header_end - int(extra_size)
+                    file_encrypted = bool(extra_size and extra_start >= pos + name_size and _rar5_extra_is_encrypted(data[extra_start:header_end]))
+                    size_val = None if (file_flags & 0x0008) else int(unpacked_size)
+                    entries.append(_archive_entry_record(path, size_val, mtime, file_encrypted))
         next_pos = header_end + max(0, int(data_size))
         if next_pos <= block_start or next_pos > len(data):
             break
         pos = next_pos
-    return names
+    names = list(dict.fromkeys(entry["name"] for entry in entries if entry.get("name")))
+    encrypted = any(entry.get("encrypted") for entry in entries)
+    coverage = "complete" if (reached_end and entries) else ("partial" if entries else "unavailable")
+    return {
+        "names": names,
+        "entries": entries,
+        "source": "RAR5 header",
+        "coverage": coverage,
+        "encrypted": encrypted,
+        "reason": "" if entries else "No file list was found within the header sample.",
+    }
 
-def _parse_zip_prefix_filenames(data: bytes) -> list[str]:
-    names: list[str] = []
+
+def _inspect_zip_prefix(data: bytes) -> dict[str, Any]:
+    entries: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    eocd = data.rfind(b"PK\x05\x06")
+    if eocd >= 0 and eocd + 22 <= len(data):
+        try:
+            cd_size, cd_offset = struct.unpack_from("<II", data, eocd + 12)
+        except struct.error:
+            cd_size, cd_offset = 0, 0
+        if cd_size > 0 and cd_offset + cd_size <= eocd and data[cd_offset:cd_offset + 4] == b"PK\x01\x02":
+            pos = cd_offset
+            limit = cd_offset + cd_size
+            while pos + 46 <= limit and len(entries) < 100:
+                if data[pos:pos + 4] != b"PK\x01\x02":
+                    break
+                flags = int(struct.unpack_from("<H", data, pos + 8)[0])
+                dos_time = int(struct.unpack_from("<H", data, pos + 12)[0])
+                dos_date = int(struct.unpack_from("<H", data, pos + 14)[0])
+                uncomp_size = int(struct.unpack_from("<I", data, pos + 24)[0])
+                name_size = int(struct.unpack_from("<H", data, pos + 28)[0])
+                extra_size = int(struct.unpack_from("<H", data, pos + 30)[0])
+                comment_size = int(struct.unpack_from("<H", data, pos + 32)[0])
+                name_start = pos + 46
+                name_end = name_start + name_size
+                if name_end > limit:
+                    break
+                raw_name = data[name_start:name_end]
+                encoding = "utf-8" if (flags & 0x0800) else "cp437"
+                if not raw_name.endswith((b"/", b"\\")):
+                    path = _normalize_archive_entry_path(raw_name, encoding)
+                    if path and path not in seen_paths:
+                        seen_paths.add(path)
+                        mtime = _dos_datetime_iso(dos_time, dos_date)
+                        entries.append(_archive_entry_record(path, uncomp_size, mtime, bool(flags & 0x0001)))
+                pos = name_end + extra_size + comment_size
+            if entries:
+                names = list(dict.fromkeys(entry["name"] for entry in entries if entry.get("name")))
+                return {
+                    "names": names,
+                    "entries": entries,
+                    "source": "ZIP Central Directory",
+                    "coverage": "complete",
+                    "encrypted": any(entry.get("encrypted") for entry in entries),
+                    "reason": "",
+                }
+
     pos = 0
     signature = b"PK\x03\x04"
-    while len(names) < 24:
+    while len(entries) < 100:
         idx = data.find(signature, pos)
         if idx < 0 or idx + 30 > len(data):
             break
         try:
             flags = int(struct.unpack_from("<H", data, idx + 6)[0])
+            dos_time = int(struct.unpack_from("<H", data, idx + 10)[0])
+            dos_date = int(struct.unpack_from("<H", data, idx + 12)[0])
+            comp_size = int(struct.unpack_from("<I", data, idx + 18)[0])
+            uncomp_size = int(struct.unpack_from("<I", data, idx + 22)[0])
             name_size = int(struct.unpack_from("<H", data, idx + 26)[0])
             extra_size = int(struct.unpack_from("<H", data, idx + 28)[0])
         except struct.error:
@@ -3548,49 +4855,124 @@ def _parse_zip_prefix_filenames(data: bytes) -> list[str]:
         if name_size and name_end <= len(data):
             raw = data[name_pos:name_end]
             encoding = "utf-8" if flags & 0x0800 else "cp437"
-            try:
-                name = raw.decode(encoding, errors="replace").replace("\\", "/").split("/")[-1].strip()
-            except Exception:
-                name = _decode_archive_name(raw)
-            if name and name not in names:
-                names.append(name[:512])
-        # Local data usually follows, so scanning for another signature is a
-        # best-effort convenience rather than a requirement for title recovery.
-        pos = max(name_end + extra_size, idx + 4)
-    return names
+            if not raw.endswith((b"/", b"\\")):
+                path = _normalize_archive_entry_path(raw, encoding)
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    mtime = _dos_datetime_iso(dos_time, dos_date)
+                    size_val = None if (flags & 0x0008 and uncomp_size == 0) else uncomp_size
+                    entries.append(_archive_entry_record(path, size_val, mtime, bool(flags & 0x0001)))
+        step_after = name_end + extra_size
+        if comp_size > 0 and not (flags & 0x0008) and step_after + comp_size + 4 <= len(data) and data[step_after + comp_size:step_after + comp_size + 4] == signature:
+            pos = step_after + comp_size
+        else:
+            pos = max(step_after, idx + 4)
+    names = list(dict.fromkeys(entry["name"] for entry in entries if entry.get("name")))
+    return {
+        "names": names,
+        "entries": entries,
+        "source": "ZIP header",
+        "coverage": "partial" if entries else "unavailable",
+        "encrypted": any(entry.get("encrypted") for entry in entries),
+        "reason": "" if entries else "No file list was found within the header sample.",
+    }
+
+
+def _inspect_7z_prefix(data: bytes) -> dict[str, Any]:
+    sig = data[:64].find(b"7z\xbc\xaf'\x1c")
+    if sig < 0:
+        return {"names": [], "entries": [], "source": "", "coverage": "unavailable", "encrypted": False, "reason": ""}
+    reason = "The 7-Zip directory is outside this bounded header sample."
+    if sig + 32 <= len(data):
+        offset, size = struct.unpack_from("<QQ", data, sig + 12)
+        start = sig + 32 + offset
+        if size > 0 and start + size <= len(data):
+            reason = (
+                "The sampled 7-Zip directory is encoded. A sidecar may identify its contents."
+                if data[start] == 0x17
+                else "The 7-Zip directory could not be listed from this sample. A sidecar may identify its contents."
+            )
+    # The encoded-header marker alone cannot distinguish compression from encryption.
+    return {"names": [], "entries": [], "source": "7-Zip header", "coverage": "unavailable", "encrypted": False, "reason": reason}
+
+
+def _inspect_archive_prefix(data: bytes) -> dict[str, Any]:
+    if not data:
+        return {"names": [], "entries": [], "source": "", "coverage": "unavailable", "encrypted": False, "reason": "No file list was found within the header sample."}
+    if b"Rar!\x1a\x07\x01\x00" in data[:64]:
+        return _inspect_rar5_prefix(data)
+    if b"Rar!\x1a\x07\x00" in data[:64]:
+        return _inspect_rar4_prefix(data)
+    if data[:64].find(b"PK\x03\x04") == 0 or data[:4] in {b"PK\x05\x06", b"PK\x07\x08"}:
+        return _inspect_zip_prefix(data)
+    if b"7z\xbc\xaf'\x1c" in data[:64]:
+        return _inspect_7z_prefix(data)
+    return {"names": [], "entries": [], "source": "", "coverage": "unavailable", "encrypted": False, "reason": "No file list was found within the header sample."}
+
+
+def _inspect_sidecar_bytes(data: bytes, filename: str = "") -> dict[str, Any]:
+    ext = Path(str(filename or "")).suffix.casefold()
+    entries: list[dict[str, Any]] = []
+    source = ""
+    if b"PAR2\x00PKT" in data[:1024 * 64] or ext == ".par2":
+        source = "PAR2 index"
+        for item in _parse_par2_file_descriptors(data)[:100]:
+            path = _normalize_archive_entry_path(str(item.get("filename") or ""))
+            if path:
+                entries.append(_archive_entry_record(path, int(item.get("size") or 0)))
+    elif ext == ".sfv":
+        source = "SFV sidecar"
+        for name in _parse_sfv_filenames(data)[:100]:
+            path = _normalize_archive_entry_path(name)
+            if path:
+                entries.append(_archive_entry_record(path))
+    elif ext in {".nfo", ".txt"}:
+        source = "NFO sidecar" if ext == ".nfo" else "Text sidecar"
+        text = data.decode("utf-8", errors="replace")
+        seen: set[str] = set()
+        for match in re.finditer(r"([A-Za-z0-9][A-Za-z0-9._() -]{1,180}\.(?:mkv|mp4|avi|mov|m4v|mp3|flac|iso|pdf|epub|rar|7z|zip))", text, re.I):
+            path = _normalize_archive_entry_path(match.group(1))
+            if path and path not in seen:
+                seen.add(path)
+                entries.append(_archive_entry_record(path))
+            if len(entries) >= 100:
+                break
+    title = ""
+    if ext in {".nfo", ".txt"}:
+        match = re.search(r"(?im)^\s*(?:release(?: name| title)?|title)\s*[:=]\s*([^\r\n]{3,200})", data[:65536].decode("utf-8", errors="replace"))
+        if match:
+            title = match.group(1).strip()
+    names = list(dict.fromkeys(entry["name"] for entry in entries if entry.get("name")))
+    return {
+        "names": names,
+        "entries": entries,
+        "title": title,
+        "source": source if entries or title else "",
+        "coverage": "partial" if entries else "unavailable",
+        "encrypted": False,
+        "reason": "" if entries else "No file list was found within the header or sidecar sample.",
+    }
+
+
+def _parse_rar4_prefix_filenames(data: bytes) -> list[str]:
+    return _inspect_rar4_prefix(data)["names"][:24]
+
+
+def _parse_rar5_prefix_filenames(data: bytes) -> list[str]:
+    return _inspect_rar5_prefix(data)["names"][:24]
+
+
+def _parse_zip_prefix_filenames(data: bytes) -> list[str]:
+    return _inspect_zip_prefix(data)["names"][:24]
+
 
 def _parse_7z_prefix_filenames(data: bytes) -> list[str]:
-    if b"7z\xbc\xaf'\x1c" not in data[:64]:
-        return []
-    # 7-Zip headers may be encoded/compressed.  When they are plain, filenames
-    # often remain visible as UTF-16LE strings. Keep this heuristic deliberately
-    # strict so random binary bytes are never presented as a recovered title.
-    names: list[str] = []
-    known = r"(?:mkv|mp4|avi|mov|m4v|mp3|flac|iso|exe|pdf|epub|nfo|sfv|rar|7z|zip)"
-    pattern = re.compile(rb"((?:[ -~]\x00){4,180}\." + known.encode("ascii") + rb"\x00)", re.I)
-    for match in pattern.finditer(data[:NAME_RESOLUTION_ARCHIVE_PROBE_BYTES]):
-        try:
-            name = match.group(1).decode("utf-16le", errors="ignore").replace("\\", "/").split("/")[-1].strip(" \x00")
-        except Exception:
-            continue
-        if 4 <= len(name) <= 512 and name not in names:
-            names.append(name)
-        if len(names) >= 24:
-            break
-    return names
+    return _inspect_7z_prefix(data)["names"][:24]
+
 
 def _parse_archive_prefix_filenames(data: bytes) -> tuple[list[str], str]:
-    if not data:
-        return [], ""
-    if b"Rar!\x1a\x07\x01\x00" in data[:64]:
-        return _parse_rar5_prefix_filenames(data), "RAR5 header"
-    if b"Rar!\x1a\x07\x00" in data[:64]:
-        return _parse_rar4_prefix_filenames(data), "RAR header"
-    if data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
-        return _parse_zip_prefix_filenames(data), "ZIP header"
-    if data.startswith(b"7z\xbc\xaf'\x1c"):
-        return _parse_7z_prefix_filenames(data), "7-Zip header"
-    return [], ""
+    info = _inspect_archive_prefix(data)
+    return list(info.get("names") or [])[:24], str(info.get("source") or "")
 
 def _filename_looks_obfuscated(filename: str) -> bool:
     name = str(filename or "").replace("\\", "/").split("/")[-1].strip()
@@ -3633,20 +5015,28 @@ def _archive_probe_candidate(filename: str) -> bool:
         return int(m.group(1)) == 1
     return lower.endswith((".rar", ".zip", ".7z"))
 
-def _probe_archive_metadata(provider: dict[str, Any], group: str, target: int | str, filename: str) -> tuple[list[str], str]:
+def _probe_archive_metadata(provider: dict[str, Any], group: str, item: dict[str, Any], filename: str, *, cancel_check=None) -> tuple[list[str], str]:
     if not _archive_probe_candidate(filename):
         return [], ""
-    password = unprotect_secret(provider.get("password_protected", ""))
-    client = NntpClient(
-        provider["host"], provider["port"], bool(provider.get("ssl", True)),
-        provider.get("username", ""), password, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False,
-    )
+    first = next((segment for segment in (item.get("segments") or [])
+                  if isinstance(segment, dict) and segment.get("part") == 1), {})
+    article = first.get("article")
+    message_id = normalize_nzb_message_id(first.get("message_id"))
+    if type(article) is not int or not 0 < article < 2**63 or not re.fullmatch(r'<[!-;=?-~]{1,250}>', message_id):
+        return [], ""
+    client = browse_client(provider, SLOT_WORK, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
     try:
-        client.connect(); client.group(group)
-        prefix, _ = client.body_yenc_decoded_prefix(target)
+        with _track_browse_client(cancel_check, client), _track_interactive_client(str(provider.get("id") or ""), client):
+            client.connect(cancel_check=cancel_check)
+            client.group(group)
+            prefix = client.archive_header_sample(article, message_id, cancel_check or (lambda: None))
         names, source = _parse_archive_prefix_filenames(prefix)
         return names[:100], source if names else ""
+    except ConnectionSlotBusy:
+        raise  # not an answer, so it must not be remembered as "no names"
     except Exception:
+        if cancel_check is not None:
+            cancel_check()
         return [], ""
     finally:
         client.abort()
@@ -3677,15 +5067,13 @@ def _metadata_title_hint(names: list[str]) -> str:
         counts[norm] = (count + 1, candidate)
     return max(counts.values(), key=lambda item: (item[0], len(item[1])))[1][:512]
 
-def _probe_yenc_name(provider: dict[str, Any], group: str, target: int | str) -> tuple[str, dict[str, Any]]:
-    password = unprotect_secret(provider.get("password_protected", ""))
-    client = NntpClient(
-        provider["host"], provider["port"], bool(provider.get("ssl", True)),
-        provider.get("username", ""), password, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False,
-    )
+def _probe_yenc_name(provider: dict[str, Any], group: str, target: int | str, *, cancel_check=None) -> tuple[str, dict[str, Any]]:
+    client = browse_client(provider, SLOT_WORK, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
     try:
-        client.connect(); client.group(group)
-        lines = client.body_control_prefix(target)
+        with _track_browse_client(cancel_check, client), _track_interactive_client(str(provider.get("id") or ""), client):
+            client.connect(cancel_check=cancel_check)
+            client.group(group)
+            lines = client.body_control_prefix(target)
         meta: dict[str, Any] = {"encoding": "yenc"}
         for line in lines:
             control = _control_view(line)
@@ -3705,7 +5093,7 @@ def _probe_yenc_name(provider: dict[str, Any], group: str, target: int | str) ->
         except Exception:
             pass
 
-def _probe_small_metadata(provider: dict[str, Any], group: str, item: dict[str, Any], filename: str) -> tuple[list[str], str]:
+def _probe_small_metadata(provider: dict[str, Any], group: str, item: dict[str, Any], filename: str, *, cancel_check=None) -> tuple[list[str], str]:
     ext = Path(filename).suffix.casefold()
     lower = filename.casefold()
     if ext not in {".par2", ".sfv"} or re.search(r"(?i)\.vol\d+[+_]\d+\.par2$", lower):
@@ -3723,16 +5111,22 @@ def _probe_small_metadata(provider: dict[str, Any], group: str, item: dict[str, 
     temp = CACHE_DIR / f".name-meta-{token}{ext}"
     temp.unlink(missing_ok=True)
     try:
-        written, _ = _assemble_segments(provider, group, segments, temp, max_bytes=NAME_RESOLUTION_METADATA_MAX_BYTES + 1)
+        written, _ = _assemble_segments(provider, group, segments, temp, max_bytes=NAME_RESOLUTION_METADATA_MAX_BYTES + 1, cancel_check=cancel_check)
         if written <= 0 or written > NAME_RESOLUTION_METADATA_MAX_BYTES:
             return [], ""
         data = temp.read_bytes()
         if ext == ".par2":
             return _parse_par2_filenames(data), "PAR2 metadata"
         return _parse_sfv_filenames(data), "SFV metadata"
+    except ConnectionSlotBusy:
+        raise
     except Exception:
+        if cancel_check is not None:
+            cancel_check()
         return [], ""
     finally:
+        # This runs on a name-lookup thread, which has no other idle timer.
+        _arm_preview_worker_idle_close()
         temp.unlink(missing_ok=True)
 
 def _representative_name_probe_targets(item: dict[str, Any]) -> list[int | str]:
@@ -3784,14 +5178,15 @@ def _name_probe_failure(client_key: str, failure: dict[str, Any], *, attempts: i
     }
 
 
-def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, group: str, item: dict[str, Any]) -> dict[str, Any]:
+def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, group: str, item: dict[str, Any], *, cancel_check=None) -> dict[str, Any]:
+    if cancel_check is not None:
+        cancel_check()
+    probe_options = {"cancel_check": cancel_check} if cancel_check is not None else {}
     client_key = str(item.get("client_key") or "")
     returned_fields = ("source", "confidence", "title_hint", "metadata_source", "metadata_names", "archive_source", "archive_names", "title_source", "archive_checked")
     targets = _representative_name_probe_targets(item)
     if not targets:
         return {"client_key": client_key, "resolved": False, "error": "No retrievable article reference", "code": "no_article_reference", "retryable": False, "deferred": False}
-    target_value = targets[0]
-
     cached = _name_resolution_lookup(provider_id, group, item)
     cached_status = str((cached or {}).get("name_status") or "")
     if cached and cached_status == "opaque_yenc_name" and str(cached.get("raw_yenc_name") or ""):
@@ -3815,7 +5210,7 @@ def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, gro
         archive_recent = float(cached.get("archive_checked_ts", 0) or 0) >= time.time() - 14 * 24 * 60 * 60
         needs_archive_upgrade = bool(media and not str(cached.get("title_hint") or "") and _archive_probe_candidate(filename) and not archive_recent)
         if needs_archive_upgrade:
-            archive_names, archive_source = _probe_archive_metadata(provider, group, target_value, filename)
+            archive_names, archive_source = _probe_archive_metadata(provider, group, item, filename, **probe_options)
             upgraded = dict(cached)
             upgraded["archive_checked_ts"] = time.time()
             upgraded["archive_names"] = archive_names
@@ -3841,11 +5236,10 @@ def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, gro
     # so one throttled batch cannot turn the rest of the page into NAME UNAVAILABLE.
     for attempt_no, probe_target in enumerate(targets, start=1):
         try:
-            raw_yenc_name, ymeta = _probe_yenc_name(provider, group, probe_target)
+            raw_yenc_name, ymeta = _probe_yenc_name(provider, group, probe_target, **probe_options)
             successful_body_probes += 1
             if raw_yenc_name:
                 media_candidate = _resolution_filename_media(raw_yenc_name)
-                target_value = probe_target
                 if media_candidate:
                     filename = str(media_candidate.get("filename") or raw_yenc_name)
                 else:
@@ -3855,6 +5249,8 @@ def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, gro
                 # uploader intentionally omitted a recognizable extension.
                 break
         except Exception as exc:
+            if cancel_check is not None:
+                cancel_check()
             failure = classify_nntp_failure(exc)
             if bool(failure.get("retryable")):
                 return _name_probe_failure(client_key, failure, attempts=attempt_no)
@@ -3900,14 +5296,14 @@ def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, gro
             "code": "probe_articles_missing", "retryable": False, "deferred": False,
             "probe_attempts": missing_probes,
         }
-    metadata_names, metadata_source = _probe_small_metadata(provider, group, item, filename)
+    metadata_names, metadata_source = _probe_small_metadata(provider, group, item, filename, **probe_options)
     metadata_hint = _metadata_title_hint(metadata_names)
     title_hint = metadata_hint
     archive_names: list[str] = []
     archive_source = ""
     archive_checked_ts = 0.0
     if not title_hint and _archive_probe_candidate(filename):
-        archive_names, archive_source = _probe_archive_metadata(provider, group, target_value, filename)
+        archive_names, archive_source = _probe_archive_metadata(provider, group, item, filename, **probe_options)
         archive_checked_ts = time.time()
         title_hint = _metadata_title_hint(archive_names)
     title_source = metadata_source if metadata_hint else archive_source if title_hint else "yEnc header"
@@ -3922,10 +5318,11 @@ def _resolve_article_name_worker(provider: dict[str, Any], provider_id: str, gro
     result_fields = {**{k: entry.get(k) for k in returned_fields}, "archive_checked": bool(archive_checked_ts or not _archive_probe_candidate(filename))}
     return {"client_key": client_key, "resolved": True, "cached": False, "filename": media["filename"], "media": media, "_cache_key": key, "_cache_entry": entry, **result_fields}
 
-def resolve_article_names(provider_id: str, group: str, items: list[dict[str, Any]], *, download_fallback: bool = False) -> dict[str, Any]:
+def resolve_article_names(provider_id: str, group: str, items: list[dict[str, Any]], *, download_fallback: bool = False, cancel_check=None) -> dict[str, Any]:
     provider = provider_by_id(provider_id)
     limited = [dict(item) for item in items[:12] if isinstance(item, dict)]
-    future_items = [(NAME_RESOLUTION_EXECUTOR.submit(_resolve_article_name_worker, provider, provider_id, group, item), item) for item in limited]
+    options = {"cancel_check": cancel_check} if cancel_check is not None else {}
+    future_items = [(NAME_RESOLUTION_EXECUTOR.submit(_resolve_article_name_worker, provider, provider_id, group, item, **options), item) for item in limited]
     futures = [future for future, _ in future_items]
     done, pending = wait(futures, timeout=70)
     results: list[dict[str, Any]] = []
@@ -3944,7 +5341,10 @@ def resolve_article_names(provider_id: str, group: str, items: list[dict[str, An
             failure = classify_nntp_failure(exc)
             results.append(_name_probe_failure(str(item.get("client_key") or ""), failure))
     pending_cache = [(str(result.pop("_cache_key")), dict(result.pop("_cache_entry"))) for result in results if result.get("_cache_key") and isinstance(result.get("_cache_entry"), dict)]
-    _store_name_resolution_entries(pending_cache)
+    with _BROWSE_SESSION_LOCK:
+        if cancel_check is not None:
+            cancel_check()
+        _store_name_resolution_entries(pending_cache)
     if download_fallback:
         by_key = {str(item.get("client_key") or ""): item for item in limited}
         for result in results:
@@ -4048,9 +5448,7 @@ def inspect_unknown_article(provider_id: str, group: str, item: dict[str, Any]) 
         raise ValueError("Invalid newsgroup")
     provider = provider_by_id(provider_id)
     target = _unknown_target(item)
-    client = NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)),
-                        provider.get("username", ""), unprotect_secret(provider.get("password_protected", "")),
-                        timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
+    client = browse_client(provider, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
     try:
         client.connect(); client.group(group)
         prefix, meta = client.body_yenc_decoded_prefix(target, max_decoded=16384, max_wire=98304)
@@ -4122,9 +5520,7 @@ def save_unknown_fragment(provider_id: str, group: str, item: dict[str, Any]) ->
         raise ValueError("Article exceeds 4 MB safety limit")
     provider = provider_by_id(provider_id)
     target = _unknown_target(item)
-    client = _UnknownLimitedClient(provider["host"], provider["port"], bool(provider.get("ssl", True)),
-                                    provider.get("username", ""), unprotect_secret(provider.get("password_protected", "")),
-                                    timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
+    client = browse_client(provider, cls=_UnknownLimitedClient, timeout=NAME_RESOLUTION_SOCKET_TIMEOUT, probe_capabilities=False)
     stage = _UnknownLimitedBuffer()
     try:
         client.connect(); client.group(group)
@@ -4146,6 +5542,8 @@ def save_unknown_fragment(provider_id: str, group: str, item: dict[str, Any]) ->
         raise ValueError("yEnc CRC32 mismatch; nothing saved")
     token = hashlib.sha256(f"{provider_id}|{group}|{target}".encode("utf-8")).hexdigest()[:16].upper()
     folder = DOWNLOAD_DIR / "Unidentified Fragments"
+    if PORTABLE:
+        PORTABLE.path(folder, within='downloads')
     folder.mkdir(parents=True, exist_ok=True)
     for n in range(1, 1000):
         suffix = "" if n == 1 else f" ({n})"
@@ -4533,8 +5931,11 @@ def _signature_media(path: Path, generated_filename: str) -> dict[str, Any] | No
 
 _preview_lock = threading.Lock()
 _preview_tokens: dict[str, dict[str, Any]] = {}
-_preview_build_locks: dict[str, threading.Lock] = {}
+# A lock disappears once no build holds or waits for it.
+_preview_build_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = weakref.WeakValueDictionary()
 _preview_worker_local = threading.local()
+_preview_idle_lock = threading.Lock()
+_preview_idle_holders: list[dict[str, Any]] = []
 PREVIEW_EXECUTOR = ThreadPoolExecutor(max_workers=PREVIEW_WORKER_COUNT, thread_name_prefix="usenet-preview")
 # v3.6.8: visible very-large multipart images may borrow a very small number
 # of extra BODY lanes.  The global cap is deliberately lower than the normal
@@ -4555,85 +5956,170 @@ def _provider_connection_key(provider: dict[str, Any]) -> tuple[Any, ...]:
         int(provider.get("port", 563)), bool(provider.get("ssl", True)), provider.get("username", ""),
     )
 
-def _cancel_preview_idle_timer(holder: dict[str, Any] | None) -> None:
-    if not holder:
+
+_interactive_preview_lock = threading.Lock()
+_interactive_preview_generation: dict[str, int] = {}
+_interactive_preview_clients: dict[str, weakref.WeakSet] = {}
+_provider_reconnect_lock = threading.Lock()
+_providers_reconnecting: set[str] = set()
+
+
+def _clear_archive_inspection_caches(provider_ids: set[str] | None = None) -> None:
+    keys = {_provider_account_key(provider_by_id(pid)) for pid in (provider_ids or ()) if any(p.get("id") == pid for p in get_providers())}
+    with _ARCHIVE_CONTENTS_LOCK:
+        if not provider_ids:
+            _ARCHIVE_CONTENTS_CACHE.clear()
+        else:
+            for k in [key for key in _ARCHIVE_CONTENTS_CACHE if key[0] in provider_ids]:
+                _ARCHIVE_CONTENTS_CACHE.pop(k, None)
+    with _ARCHIVE_AVAILABILITY_LOCK:
+        if not provider_ids:
+            _ARCHIVE_AVAILABILITY_CACHE.clear()
+        else:
+            for k in [key for key in _ARCHIVE_AVAILABILITY_CACHE if key[0] in provider_ids or key[0] in keys]:
+                _ARCHIVE_AVAILABILITY_CACHE.pop(k, None)
+
+
+def _retire_interactive_previews(provider_id: str, *, target_ids: set[str] | None = None) -> None:
+    ids = set(target_ids or ())
+    if provider_id:
+        ids.add(str(provider_id))
+    clients = []
+    with _interactive_preview_lock:
+        for pid in ids:
+            _interactive_preview_generation[pid] = _interactive_preview_generation.get(pid, 0) + 1
+            clients.extend(_interactive_preview_clients.pop(pid, ()))
+    for client in clients:
+        client.abort()
+    if ids:
+        _clear_archive_inspection_caches(ids)
+
+
+@contextmanager
+def _track_interactive_client(provider_id: str, client: NntpClient):
+    pid = str(provider_id or "")
+    if pid:
+        with _interactive_preview_lock:
+            _interactive_preview_clients.setdefault(pid, weakref.WeakSet()).add(client)
+    try:
+        yield
+    finally:
+        if pid:
+            with _interactive_preview_lock:
+                bucket = _interactive_preview_clients.get(pid)
+                if bucket is not None:
+                    bucket.discard(client)
+
+def _close_preview_holder(holder: dict[str, Any] | None) -> None:
+    if not holder or not holder.get("client"):
         return
-    timer = holder.pop("idle_timer", None)
-    holder["idle_marker"] = None
-    if timer is not None:
-        try:
-            timer.cancel()
-        except Exception:
-            pass
+    holder["closed"] = True
+    holder.pop("idle_timer", None)  # the timer points back here
+    try:
+        holder["client"].close()
+    except Exception:
+        pass
 
 def _close_worker_client() -> None:
-    holder = getattr(_preview_worker_local, "holder", None)
-    _cancel_preview_idle_timer(holder)
-    if holder and holder.get("client"):
-        try:
-            holder["client"].close()
-        except Exception:
-            pass
-        holder["closed"] = True
+    _close_preview_holder(getattr(_preview_worker_local, "holder", None))
     _preview_worker_local.holder = None
+
+def _take_idle_preview_holder(key: tuple[Any, ...], group: str) -> dict[str, Any] | None:
+    """Reuse a warm connection another worker left behind, same group first."""
+    rank = getattr(_preview_worker_local, "rank", SLOT_WORK)
+    with _preview_idle_lock:
+        matches = [holder for holder in reversed(_preview_idle_holders) if holder["key"] == key]
+        for holder in sorted(matches, key=lambda item: item.get("group") != group):
+            slot = getattr(holder["client"], "slot", None)
+            if slot is None or slot.set_busy(rank):
+                _preview_idle_holders.remove(holder)
+                holder.pop("idle_timer").cancel()
+                return holder
+    return None
 
 def _arm_preview_worker_idle_close() -> None:
     """Release an idle preview socket quickly after a browsing burst.
 
     High-concurrency gallery browsing may temporarily use most of a provider's
-    configured connection budget. Keep sockets warm while work is flowing, but
-    close each worker's NNTP session a few seconds after its last task so a real
-    download can reclaim the provider connection budget promptly.
+    configured connection budget. A finished worker leaves its connection for the
+    next one, and it closes a few seconds later so a real download can reclaim the
+    provider connection budget promptly.
     """
     holder = getattr(_preview_worker_local, "holder", None)
+    _preview_worker_local.holder = None
     if not holder or not holder.get("client") or holder.get("closed"):
         return
-    _cancel_preview_idle_timer(holder)
-    marker = object()
-    holder["idle_marker"] = marker
-    client = holder["client"]
-    def expire() -> None:
-        if holder.get("idle_marker") is not marker:
-            return
-        if time.monotonic() - float(holder.get("last_used", 0.0)) < PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS - 0.05:
-            return
-        try:
-            client.close()
-        except Exception:
-            pass
-        holder["closed"] = True
-        holder["idle_timer"] = None
-    timer = threading.Timer(PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS, expire)
+    if not holder["client"].is_connected():
+        _close_preview_holder(holder)
+        return
+    def close_idle() -> None:
+        with _preview_idle_lock:
+            if holder not in _preview_idle_holders:
+                return
+            _preview_idle_holders.remove(holder)
+        _close_preview_holder(holder)
+    holder["last_used"] = time.monotonic()
+    timer = threading.Timer(PREVIEW_CONNECTION_IDLE_CLOSE_SECONDS, close_idle)
     timer.daemon = True
     holder["idle_timer"] = timer
+    with _preview_idle_lock:
+        _preview_idle_holders.append(holder)
+        slot = getattr(holder["client"], "slot", None)
+        if slot is not None:
+            slot.set_idle(close_idle)
     timer.start()
 
-def _preview_worker_client(provider: dict[str, Any], group: str, force_reconnect: bool = False) -> NntpClient:
+def _preview_worker_client(provider: dict[str, Any], group: str, force_reconnect: bool = False, cancel_check=None) -> NntpClient:
     """Return a warm NNTP connection owned exclusively by the current preview worker."""
-    key = _provider_connection_key(provider)
+    provider_key = _provider_connection_key(provider)
+    provider_id = str(provider_key[0])
+    with _interactive_preview_lock:
+        key = (*provider_key, _interactive_preview_generation.get(provider_id, 0))
+    def check_generation():
+        if cancel_check is not None:
+            cancel_check()
+        with _interactive_preview_lock:
+            if key[-1] != _interactive_preview_generation.get(provider_id, 0):
+                raise BrowseSessionCancelled('Provider connection was replaced')
+
     holder = getattr(_preview_worker_local, "holder", None)
-    _cancel_preview_idle_timer(holder)
     now = time.monotonic()
-    stale = bool(holder and (holder.get("closed") or now - float(holder.get("last_used", now)) > 90))
+    if holder is None and not force_reconnect:
+        holder = _preview_worker_local.holder = _take_idle_preview_holder(key, group)
+    stale = bool(holder and (holder.get("closed") or not holder["client"].is_connected() or now - float(holder.get("last_used", now)) > 90))
     if force_reconnect or stale or not holder or holder.get("key") != key:
         _close_worker_client()
-        password = unprotect_secret(provider.get("password_protected", ""))
-        client = NntpClient(
-            provider["host"], provider["port"], bool(provider.get("ssl", True)),
-            provider.get("username", ""), password, timeout=PREVIEW_SOCKET_TIMEOUT, probe_capabilities=False,
-        )
-        client.connect()
+        client = browse_client(provider, getattr(_preview_worker_local, "rank", SLOT_WORK),
+                               timeout=PREVIEW_SOCKET_TIMEOUT, probe_capabilities=False)
+        try:
+            with _interactive_preview_lock:
+                if key[-1] != _interactive_preview_generation.get(provider_id, 0):
+                    raise BrowseSessionCancelled('Provider connection was replaced')
+                _interactive_preview_clients.setdefault(provider_id, weakref.WeakSet()).add(client)
+            with _track_browse_client(cancel_check, client):
+                client.connect(cancel_check=check_generation)
+                check_generation()
+        except Exception:
+            client.close()
+            if cancel_check is not None:
+                cancel_check()
+            raise
         holder = {"key": key, "client": client, "group": "", "last_used": now, "closed": False}
         _preview_worker_local.holder = holder
     client = holder["client"]
     if holder.get("group") != group:
         try:
-            client.group(group)
+            with _track_browse_client(cancel_check, client):
+                client.group(group)
         except Exception:
+            _close_worker_client()
+            if cancel_check is not None:
+                cancel_check()
             if force_reconnect:
                 raise
-            return _preview_worker_client(provider, group, force_reconnect=True)
+            return _preview_worker_client(provider, group, force_reconnect=True, cancel_check=cancel_check)
         holder["group"] = group
+    check_generation()
     holder["last_used"] = now
     return client
 
@@ -4683,14 +6169,16 @@ def _thumbnail_token_fast_key(provider: dict[str, Any], group: str, segments: li
 
 def thumbnail_cache_token(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], media: dict[str, Any]) -> str:
     global _THUMB_TOKEN_CACHE_HITS, _THUMB_TOKEN_CACHE_MISSES
-    fast_key = _thumbnail_token_fast_key(provider, group, segments, media)
-    with _THUMB_TOKEN_CACHE_LOCK:
-        cached = _THUMB_TOKEN_CACHE.get(fast_key)
-        if cached is not None:
-            _THUMB_TOKEN_CACHE.move_to_end(fast_key)
-            _THUMB_TOKEN_CACHE_HITS += 1
-            return cached
-        _THUMB_TOKEN_CACHE_MISSES += 1
+    # The endpoints cover every segment only for one- and two-part posts.
+    fast_key = _thumbnail_token_fast_key(provider, group, segments, media) if len(segments) <= 2 else None
+    if fast_key is not None:
+        with _THUMB_TOKEN_CACHE_LOCK:
+            cached = _THUMB_TOKEN_CACHE.get(fast_key)
+            if cached is not None:
+                _THUMB_TOKEN_CACHE.move_to_end(fast_key)
+                _THUMB_TOKEN_CACHE_HITS += 1
+                return cached
+            _THUMB_TOKEN_CACHE_MISSES += 1
     identity = {
         "provider": provider.get("id") or provider.get("host", ""),
         "group": group,
@@ -4700,6 +6188,8 @@ def thumbnail_cache_token(provider: dict[str, Any], group: str, segments: list[d
     }
     raw = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     token = hashlib.sha256(raw).hexdigest()[:32]
+    if fast_key is None:
+        return token
     with _THUMB_TOKEN_CACHE_LOCK:
         _THUMB_TOKEN_CACHE[fast_key] = token
         _THUMB_TOKEN_CACHE.move_to_end(fast_key)
@@ -4802,6 +6292,8 @@ def thumbnail_prefers_full_preview(token: str) -> bool:
         entry = _thumbnail_catalog_get(token)
         if entry is not None and "full" in entry:
             return bool(entry.get("full"))
+        if _THUMB_CATALOG_READY:
+            return False
     except NameError:
         entry = None
     try:
@@ -4841,6 +6333,7 @@ def thumbnail_cache_url(token: str, path: Path | None = None) -> str:
 
 THUMB_HELPER_EXE = APP_DIR / "NewzDeckThumb.exe"
 
+@functools.lru_cache(maxsize=1)
 def _physical_memory_bytes() -> int:
     try:
         if sys.platform == "win32":
@@ -5001,6 +6494,9 @@ def _thumbnail_catalog_token_from_path(path: Path) -> str:
         return name[:-11]
     return path.stem
 
+# Removed while the scan was running, so the scan must not bring them back.
+_THUMB_CATALOG_REMOVED: set[str] = set()
+
 def _thumbnail_catalog_build() -> None:
     global _THUMB_CATALOG_READY, _THUMB_CATALOG_BUILDING, _THUMB_CATALOG_SCAN_FILES
     built: dict[str, dict[str, Any]] = {}
@@ -5038,6 +6534,9 @@ def _thumbnail_catalog_build() -> None:
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             continue
     with _THUMB_CATALOG_LOCK:
+        for token in _THUMB_CATALOG_REMOVED:
+            built.pop(token, None)
+        _THUMB_CATALOG_REMOVED.clear()
         # Preserve entries learned while the background scan was running.
         for token, current in _THUMB_CATALOG.items():
             built.setdefault(token, {}).update(current)
@@ -5091,6 +6590,8 @@ def _thumbnail_catalog_register_full(token: str, value: bool = True) -> None:
 def _thumbnail_catalog_remove(token: str) -> None:
     with _THUMB_CATALOG_LOCK:
         _THUMB_CATALOG.pop(token,None)
+        if _THUMB_CATALOG_BUILDING:
+            _THUMB_CATALOG_REMOVED.add(token)
 
 def _thumbnail_catalog_clear() -> None:
     global _THUMB_CATALOG_READY, _THUMB_CATALOG_BUILDING
@@ -5132,7 +6633,7 @@ def thumbnail_transfer_stats() -> dict[str, Any]:
             "average_bytes": int(avg_bytes), "total_bytes": int(_THUMB_TRANSFER_BYTES),
         }
 
-def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
+def create_native_thumbnail(source: Path, token: str, cancel_check=None) -> dict[str, Any] | None:
     """Create a compact JPEG thumbnail outside the browser with a RAM-aware decode budget.
 
     NNTP reconstruction can remain highly parallel, but full-resolution image decode is
@@ -5149,7 +6650,10 @@ def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
     dims = image_dimensions(source)
     if dims and image_is_too_small_for_gallery(dims[0], dims[1]):
         temp.unlink(missing_ok=True)
-        return remember_small_image(token, dims[0], dims[1])
+        with _BROWSE_SESSION_LOCK:
+            if cancel_check is not None:
+                cancel_check()
+            return remember_small_image(token, dims[0], dims[1])
     megapixels = ((dims[0] * dims[1]) / 1_000_000.0) if dims else 0.0
     timeout_seconds = 20 if megapixels <= 25 else (32 if megapixels <= 60 else 45)
     wait_started = time.monotonic()
@@ -5163,6 +6667,8 @@ def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
         _THUMB_DECODE_WAIT_MS += waited_ms
         _THUMB_DECODE_RUNS += 1
     try:
+        if cancel_check is not None:
+            cancel_check()
         decode_started = time.monotonic()
         meta = THUMB_HELPER_POOL.run(source, temp, 480, timeout_seconds)
         # Keep a compatibility fallback for platforms/tests where persistent worker
@@ -5194,7 +6700,10 @@ def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
             temp.unlink(missing_ok=True)
             source_width = int(meta.get("source_width",0) or (dims[0] if dims else 0))
             source_height = int(meta.get("source_height",0) or (dims[1] if dims else 0))
-            remember_thumbnail_full_fallback(token)
+            with _BROWSE_SESSION_LOCK:
+                if cancel_check is not None:
+                    cancel_check()
+                remember_thumbnail_full_fallback(token)
             _thumbnail_helper_stat("blank_rejections", 1)
             return {
                 "thumbnail_token": token, "thumbnail_url": "", "cached": False, "visual_blank": True,
@@ -5210,7 +6719,7 @@ def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
         if thumb_width <= 0 or thumb_height <= 0:
             temp.unlink(missing_ok=True)
             return None
-        temp.replace(output)
+        _replace_browse_output(temp, output, cancel_check)
         _mark_thumbnail_stats_dirty()
         cleanup_thumbnail_cache()
         source_width = int(meta.get("source_width",0) or (dims[0] if dims else thumb_width))
@@ -5231,6 +6740,9 @@ def create_native_thumbnail(source: Path, token: str) -> dict[str, Any] | None:
     except (OSError, subprocess.SubprocessError, ValueError):
         temp.unlink(missing_ok=True)
         return None
+    except BrowseSessionCancelled:
+        temp.unlink(missing_ok=True)
+        raise
     finally:
         with _THUMB_DECODE_STATE_LOCK:
             _THUMB_DECODE_ACTIVE = max(0, _THUMB_DECODE_ACTIVE - 1)
@@ -5385,6 +6897,18 @@ def cleanup_thumbnail_cache(max_age_days: int = 60, *, force: bool = False) -> N
             entries: list[tuple[float, int, Path]] = []
             total = 0
             changed = False
+            for pattern in ("*.small.json", "*.full"):
+                try:
+                    markers = list(THUMB_CACHE_DIR.glob(pattern))
+                except OSError:
+                    markers = []
+                for marker in markers:
+                    try:
+                        if marker.stat().st_mtime < cutoff:
+                            marker.unlink(missing_ok=True)
+                            _thumbnail_catalog_remove(marker.name.split(".", 1)[0])
+                    except OSError:
+                        pass
             try:
                 paths = list(THUMB_CACHE_DIR.glob("*.jpg"))
             except OSError:
@@ -5455,6 +6979,20 @@ def cached_preview_result(token: str, filename: str, media: dict[str, Any]) -> d
         _preview_tokens[token] = {"path": str(output_path), "mime": mime, "filename": filename, "created": time.time()}
     return {"token": token, "url": f"/media/{token}", "download_url": f"/download/{token}", "filename": filename, "mime": mime, "size": output_path.stat().st_size, "kind": media.get("kind"), "cached": True}
 
+def _track_browse_client(cancel_check, client):
+    return cancel_check.track(client) if isinstance(cancel_check, BrowseCancellation) else nullcontext()
+
+
+def _replace_browse_output(source: Path, destination: Path, cancel_check) -> None:
+    # A slow disk or virus scanner must not hold the lock every browse task shares.
+    # A file finished just after Stop is complete and named by its content, so it is safe to keep.
+    if cancel_check is not None:
+        cancel_check()
+    source.replace(destination)
+    if cancel_check is not None:
+        cancel_check()
+
+
 def _assemble_segments_sequential(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], output_path: Path, max_bytes: int | None = None, max_segments: int | None = None, cancel_check=None) -> tuple[int, int]:
     """Assemble preview segments without letting one bad part stall the gallery.
 
@@ -5479,10 +7017,11 @@ def _assemble_segments_sequential(provider: dict[str, Any], group: str, segments
                 for attempt in range(2):
                     stage = io.BytesIO()
                     try:
-                        client = _preview_worker_client(provider, group, force_reconnect=attempt > 0)
-                        part_written, meta = retrieve_segment_into_file(
-                            client, seg, stage, cancel_check=cancel_check, apply_part_offset=False,
-                        )
+                        client = _preview_worker_client(provider, group, force_reconnect=attempt > 0, cancel_check=cancel_check)
+                        with _track_browse_client(cancel_check, client):
+                            part_written, meta = retrieve_segment_into_file(
+                                client, seg, stage, cancel_check=cancel_check, apply_part_offset=False,
+                            )
                         payload = stage.getvalue()
                         begin = int(meta.get("begin", 0) or 0)
                         if begin > 0:
@@ -5497,6 +7036,8 @@ def _assemble_segments_sequential(provider: dict[str, Any], group: str, segments
                     except (NntpError, socket.error, ssl.SSLError, OSError) as exc:
                         last_exc = exc
                         _close_worker_client()
+                        if cancel_check is not None:
+                            cancel_check()
                         failure = classify_nntp_failure(exc)
                         if attempt == 0 and bool(failure.get("retryable")) and failure.get("code") != "timeout":
                             continue
@@ -5509,7 +7050,7 @@ def _assemble_segments_sequential(provider: dict[str, Any], group: str, segments
                     break
                 if max_segments is not None and fetched >= max_segments:
                     break
-        temp_path.replace(output_path)
+        _replace_browse_output(temp_path, output_path, cancel_check)
         return written, fetched
     except Exception:
         temp_path.unlink(missing_ok=True)
@@ -5529,6 +7070,21 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
             acquired += 1
         else:
             break
+    extra_clients: list[NntpClient] = []
+    if acquired and len(segments) >= 4:
+        # The first lane connects before the others ask, and the others never wait.
+        try:
+            _preview_worker_client(provider, group, cancel_check=cancel_check)
+            for _ in range(acquired):
+                slot = CONNECTION_BUDGET.slot(provider, SLOT_WORK)
+                if not CONNECTION_BUDGET.try_take(slot):
+                    break
+                extra_clients.append(browse_client(provider, slot=slot))
+        except (NntpError, OSError):
+            _close_worker_client()  # one lane tries again below
+    for _ in range(acquired - len(extra_clients)):
+        THUMB_EXTRA_LANE_SEMAPHORE.release()
+    acquired = len(extra_clients)
     actual = 1 + acquired
     if actual <= 1 or len(segments) < 4:
         for _ in range(acquired):
@@ -5537,15 +7093,15 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
 
     ordered = sorted(segments, key=lambda seg: int(seg.get("part", 1) or 1))
     buckets = [ordered[i::actual] for i in range(actual)]
-    password = unprotect_secret(provider.get("password_protected", ""))
 
-    def fetch_bucket(bucket: list[dict[str, Any]], warm: bool) -> list[tuple[int, bytes, dict[str, Any]]]:
+    def fetch_bucket(bucket: list[dict[str, Any]], direct_client: NntpClient | None) -> list[tuple[int, bytes, dict[str, Any]]]:
         results: list[tuple[int, bytes, dict[str, Any]]] = []
-        direct_client = None
+        warm = direct_client is None
         try:
             if not warm:
-                direct_client = NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""), password)
-                direct_client.__enter__(); direct_client.group(group)
+                with _track_browse_client(cancel_check, direct_client):
+                    direct_client.connect(cancel_check=cancel_check)
+                    direct_client.group(group)
             for seg in bucket:
                 if cancel_check is not None:
                     cancel_check()
@@ -5554,23 +7110,28 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
                     stage = io.BytesIO()
                     try:
                         if warm:
-                            client = _preview_worker_client(provider, group, force_reconnect=attempt > 0)
+                            client = _preview_worker_client(provider, group, force_reconnect=attempt > 0, cancel_check=cancel_check)
                         else:
                             if attempt > 0:
                                 try:
                                     direct_client.__exit__(None, None, None)
                                 except Exception:
                                     pass
-                                direct_client = NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""), password)
-                                direct_client.__enter__(); direct_client.group(group)
+                                direct_client = browse_client(provider, SLOT_WORK, wait=0)
+                                with _track_browse_client(cancel_check, direct_client):
+                                    direct_client.connect(cancel_check=cancel_check)
+                                    direct_client.group(group)
                             client = direct_client
-                        part_written, meta = retrieve_segment_into_file(client, seg, stage, cancel_check=cancel_check, apply_part_offset=False)
+                        with _track_browse_client(cancel_check, client):
+                            part_written, meta = retrieve_segment_into_file(client, seg, stage, cancel_check=cancel_check, apply_part_offset=False)
                         results.append((int(seg.get("part", 1) or 1), stage.getvalue(), meta))
                         break
                     except (NntpError, socket.error, ssl.SSLError, OSError) as exc:
                         last_exc = exc
                         if warm:
                             _close_worker_client()
+                        if cancel_check is not None:
+                            cancel_check()
                         failure = classify_nntp_failure(exc)
                         if attempt == 0 and bool(failure.get("retryable")) and failure.get("code") != "timeout":
                             continue
@@ -5591,8 +7152,8 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
     started = time.monotonic()
     try:
         with ThreadPoolExecutor(max_workers=max(1, actual - 1), thread_name_prefix="thumb-body-lane") as extras:
-            futures = [extras.submit(fetch_bucket, buckets[i], False) for i in range(1, actual)]
-            pieces = fetch_bucket(buckets[0], True)
+            futures = [extras.submit(fetch_bucket, buckets[i], extra_clients[i - 1]) for i in range(1, actual)]
+            pieces = fetch_bucket(buckets[0], None)
             for fut in futures:
                 pieces.extend(fut.result())
         pieces.sort(key=lambda item: item[0])
@@ -5607,7 +7168,7 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
                 f.write(payload); written += len(payload)
                 if max_bytes is not None and written >= max_bytes:
                     break
-        temp_path.replace(output_path)
+        _replace_browse_output(temp_path, output_path, cancel_check)
         elapsed_ms = (time.monotonic() - started) * 1000.0
         global _THUMB_TRANSFER_RUNS, _THUMB_TRANSFER_BYTES, _THUMB_TRANSFER_MS, _THUMB_TRANSFER_PARALLEL_RUNS, _THUMB_TRANSFER_MAX_LANES
         with _THUMB_TRANSFER_STATS_LOCK:
@@ -5618,6 +7179,8 @@ def _assemble_segments_parallel(provider: dict[str, Any], group: str, segments: 
         temp_path.unlink(missing_ok=True)
         raise
     finally:
+        for client in extra_clients:
+            client.close()
         for _ in range(acquired):
             THUMB_EXTRA_LANE_SEMAPHORE.release()
 
@@ -5635,6 +7198,8 @@ def _assemble_segments(provider: dict[str, Any], group: str, segments: list[dict
     return result
 
 def prepare_preview(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], media: dict[str, Any], max_mb: int, cancel_check=None) -> dict[str, Any]:
+    if cancel_check is not None:
+        cancel_check()
     if not media:
         raise ValueError("No previewable image or video was detected in this post")
     if not segments:
@@ -5679,13 +7244,15 @@ def _video_sample_token(provider: dict[str, Any], group: str, segments: list[dic
     return hashlib.sha256(raw).hexdigest()[:32]
 
 def _ffmpeg_path() -> str | None:
+    if PORTABLE:
+        return _find_local_tool(("ffmpeg.exe",))
     candidates = [APP_DIR / "ffmpeg.exe", APP_DIR / "tools" / "ffmpeg.exe"]
     for candidate in candidates:
         if candidate.exists():
             return str(candidate)
     return shutil.which("ffmpeg")
 
-def _try_ffmpeg_frame(source: Path, thumb_token: str) -> str | None:
+def _try_ffmpeg_frame(source: Path, thumb_token: str, cancel_check=None) -> str | None:
     cached = cached_thumbnail_result(thumb_token)
     if cached:
         return cached["thumbnail_url"]
@@ -5706,12 +7273,17 @@ def _try_ffmpeg_frame(source: Path, thumb_token: str) -> str | None:
     if not temp_path.exists() or temp_path.stat().st_size <= 0:
         temp_path.unlink(missing_ok=True)
         return None
-    temp_path.replace(frame_path)
+    try:
+        _replace_browse_output(temp_path, frame_path, cancel_check)
+    finally:
+        temp_path.unlink(missing_ok=True)
     _mark_thumbnail_stats_dirty()
     cleanup_thumbnail_cache()
     return thumbnail_cache_url(thumb_token, frame_path)
 
-def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], media: dict[str, Any], max_mb: int, cancel_check=None, parallel_lanes: int = 1, perf_mode: str = "all") -> dict[str, Any]:
+def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], media: dict[str, Any], max_mb: int, cancel_check=None, parallel_lanes: int = 1, perf_mode: str = "all", thumbnail_only: bool = False) -> dict[str, Any]:
+    if cancel_check is not None:
+        cancel_check()
     if media.get("kind") != "image":
         raise ValueError("Image thumbnail requested for a non-image post")
     if not segments:
@@ -5747,6 +7319,8 @@ def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list
     filename = media.get("filename") or f"preview.{media.get('extension', 'jpg')}"
     filename = re.sub(r"[^A-Za-z0-9._ -]+", "_", filename).strip() or "preview.jpg"
     if thumbnail_prefers_full_preview(thumb_token):
+        if thumbnail_only:
+            return {'deferred': True}
         full = prepare_preview(provider, group, segments, media, max_mb, cancel_check=cancel_check)
         return {
             "kind": "image", "filename": filename, "thumbnail_token": thumb_token,
@@ -5778,16 +7352,18 @@ def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list
             with _preview_lock:
                 existing_item = _preview_tokens.get(full_token)
             if existing_item:
-                decode_started = time.perf_counter(); native = create_native_thumbnail(Path(existing_item["path"]), thumb_token)
+                decode_started = time.perf_counter(); native = create_native_thumbnail(Path(existing_item["path"]), thumb_token, cancel_check)
                 _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, "thumbnail_decode", (time.perf_counter() - decode_started) * 1000.0)
                 if native:
                     if native.get("visual_blank"):
+                        if thumbnail_only:
+                            return {'deferred': True}
                         return {"kind":"image","filename":filename,"thumbnail_token":thumb_token,"thumbnail_url":existing.get("url",""),"source_url":existing.get("url",""),"source_cached":True,"cached":True,"method":"full-preview-native-blank","thumbnail_fallback":True,"width":native.get("width",0),"height":native.get("height",0)}
                     return {"kind": "image", "filename": filename, "source_cached": True, **native}
 
         suffix = Path(filename).suffix or ".jpg"
-        source_path = CACHE_DIR / f".thumbsrc-{thumb_token}{suffix}"
-        source_path.unlink(missing_ok=True)
+        # A new name each time: Windows may still hold the last file, for example during a virus scan.
+        source_path = CACHE_DIR / f".thumbsrc-{thumb_token}-{secrets.token_hex(4)}{suffix}"
         written = 0
         try:
             transfer_started = time.monotonic()
@@ -5801,15 +7377,17 @@ def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list
             if written > max_mb * 1024 * 1024:
                 raise ValueError(f"Preview exceeded the {max_mb} MB preview safety limit")
 
-            decode_started = time.perf_counter(); native = create_native_thumbnail(source_path, thumb_token)
+            decode_started = time.perf_counter(); native = create_native_thumbnail(source_path, thumb_token, cancel_check)
             _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, "thumbnail_decode", (time.perf_counter() - decode_started) * 1000.0)
             if native:
                 if native.get("visual_blank"):
+                    if thumbnail_only:
+                        return {'deferred': True}
                     preview_path = CACHE_DIR / f"{full_token}{suffix}"
                     if preview_path.exists() and preview_path.stat().st_size > 0:
                         source_path.unlink(missing_ok=True)
                     else:
-                        source_path.replace(preview_path)
+                        _replace_browse_output(source_path, preview_path, cancel_check)
                     mime = sniff_mime(preview_path, media.get("mime") or mimetypes.guess_type(filename)[0] or "application/octet-stream")
                     with _preview_lock:
                         _preview_tokens[full_token] = {"path": str(preview_path), "mime": mime, "filename": filename, "created": time.time()}
@@ -5819,11 +7397,13 @@ def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list
                         "transfer_ms": round(transfer_ms, 1), "transfer_lanes": int(parallel_lanes or 1),
                         "transfer_bytes": int(written), **native}
 
+            if thumbnail_only:
+                return {'deferred': True}
             preview_path = CACHE_DIR / f"{full_token}{suffix}"
             if preview_path.exists() and preview_path.stat().st_size > 0:
                 source_path.unlink(missing_ok=True)
             else:
-                source_path.replace(preview_path)
+                _replace_browse_output(source_path, preview_path, cancel_check)
             mime = sniff_mime(preview_path, media.get("mime") or mimetypes.guess_type(filename)[0] or "application/octet-stream")
             with _preview_lock:
                 _preview_tokens[full_token] = {"path": str(preview_path), "mime": mime, "filename": filename, "created": time.time()}
@@ -5834,11 +7414,15 @@ def prepare_image_thumbnail(provider: dict[str, Any], group: str, segments: list
                 "source_cached": False, "cached": False, "method": "browser-fallback",
             }
         finally:
-            source_path.unlink(missing_ok=True)
+            # The thumbnail is done. A file Windows still holds is removed later with the old previews.
+            with suppress(OSError):
+                source_path.unlink(missing_ok=True)
     finally:
         lock.release()
 
 def prepare_video_thumbnail(provider: dict[str, Any], group: str, segments: list[dict[str, Any]], media: dict[str, Any], cancel_check=None, perf_mode: str = "all") -> dict[str, Any]:
+    if cancel_check is not None:
+        cancel_check()
     if media.get("kind") != "video":
         raise ValueError("Video thumbnail requested for a non-video post")
     if not segments:
@@ -5860,7 +7444,7 @@ def prepare_video_thumbnail(provider: dict[str, Any], group: str, segments: list
     if full:
         _browse_perf_counter(perf_mode, "video_thumbnail_full_preview_cache_hits", 1)
         full_path = Path(_preview_tokens[full_token]["path"])
-        frame_started = time.perf_counter(); frame_url = _try_ffmpeg_frame(full_path, thumb_token)
+        frame_started = time.perf_counter(); frame_url = _try_ffmpeg_frame(full_path, thumb_token, cancel_check)
         _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, "video_thumbnail_frame", (time.perf_counter() - frame_started) * 1000.0)
         return {
             "kind": "video", "filename": filename, "sample_url": full["url"], "thumbnail_url": frame_url,
@@ -5889,31 +7473,222 @@ def prepare_video_thumbnail(provider: dict[str, Any], group: str, segments: list
         mime = media.get("mime") or mimetypes.guess_type(filename)[0] or "video/mp4"
         with _preview_lock:
             _preview_tokens[token] = {"path": str(sample_path), "mime": mime, "filename": filename, "created": time.time()}
-        frame_started = time.perf_counter(); frame_url = _try_ffmpeg_frame(sample_path, thumb_token)
+        frame_started = time.perf_counter(); frame_url = _try_ffmpeg_frame(sample_path, thumb_token, cancel_check)
         _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, "video_thumbnail_frame", (time.perf_counter() - frame_started) * 1000.0)
+        sample_size = sample_path.stat().st_size
+        if frame_url:
+            # The page only needs the sample when it has to make the picture itself.
+            with _preview_lock:
+                _preview_tokens.pop(token, None)
+            try:
+                sample_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         cleanup_preview_cache()
         return {
-            "kind": "video", "filename": filename, "sample_url": f"/media/{token}", "thumbnail_url": frame_url,
+            "kind": "video", "filename": filename, "sample_url": "" if frame_url else f"/media/{token}", "thumbnail_url": frame_url,
             "thumbnail_token": thumb_token, "browser_supported": ext in {"mp4", "m4v", "webm", "mov"},
-            "partial": fetched < len(segments), "sample_size": sample_path.stat().st_size,
+            "partial": fetched < len(segments), "sample_size": sample_size,
             "cached": bool(frame_url), "method": "ffmpeg" if frame_url else "browser",
         }
     finally:
         lock.release()
 
-def run_preview_task(func, *args, perf_mode: str | None = None, perf_stage_prefix: str = "preview"):
+_PREVIEW_ADMISSION_LOCK = threading.Lock()
+_FOREGROUND_PREVIEWS = 0
+_BACKGROUND_PREVIEW: BrowseCancellation | None = None
+_MEDIA_CACHE_LOCK = threading.Lock()
+_MEDIA_CACHE_GENERATION = 1
+
+
+def _current_media_cache_generation() -> int:
+    with _MEDIA_CACHE_LOCK:
+        return _MEDIA_CACHE_GENERATION
+
+
+def _bump_media_cache_generation() -> int:
+    global _MEDIA_CACHE_GENERATION
+    with _MEDIA_CACHE_LOCK:
+        _MEDIA_CACHE_GENERATION += 1
+        return _MEDIA_CACHE_GENERATION
+
+
+def _cancel_speculative_preview_work() -> None:
+    with _PREVIEW_ADMISSION_LOCK:
+        preempt = _BACKGROUND_PREVIEW
+    if preempt is not None:
+        preempt.preempt()
+
+
+class _AccountCapacityLimiter:
+    """Coordinate interactive preview concurrency per provider account across tabs and aliases."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._in_use: dict[tuple[Any, ...], int] = {}
+        self._backoff_until: dict[tuple[Any, ...], float] = {}
+
+    @staticmethod
+    def _key(provider: dict[str, Any]) -> tuple[Any, ...]:
+        host = str(provider.get("host", "")).strip().casefold()
+        if not host:
+            return ("id", str(provider.get("id") or ""))
+        return _provider_account_key(provider)
+
+    @staticmethod
+    def _ceiling(provider: dict[str, Any]) -> int:
+        configured = max(1, int(provider.get("connections", 20) or 20))
+        permits = getattr(DOWNLOAD_MANAGER, "recently_idle", None) or getattr(DOWNLOAD_MANAGER, "allows_speculative_connections", None)
+        downloads_idle = True if not callable(permits) else bool(permits())
+        if downloads_idle:
+            return configured
+        return max(1, configured // 3) if configured >= 3 else 1
+
+    def in_backoff(self, provider: dict[str, Any] | None) -> bool:
+        if not provider:
+            return False
+        key = self._key(provider)
+        with self._cond:
+            return float(self._backoff_until.get(key, 0.0)) > time.monotonic()
+
+    def note_connection_limit(self, provider: dict[str, Any] | None, seconds: float = 4.0) -> None:
+        if not provider:
+            return
+        key = self._key(provider)
+        with self._cond:
+            self._backoff_until[key] = max(float(self._backoff_until.get(key, 0.0)), time.monotonic() + max(0.5, float(seconds)))
+            self._cond.notify_all()
+
+    @contextmanager
+    def acquire(self, provider: dict[str, Any] | None, *, speculative: bool = False, cancel_check=None, timeout: float = 4.0, rank: int = SLOT_CLICK):
+        if not provider:
+            yield True
+            return
+        key = self._key(provider)
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        acquired = False
+        with self._cond:
+            while True:
+                if cancel_check is not None:
+                    cancel_check()
+                in_use = int(self._in_use.get(key, 0))
+                ceiling = ConnectionBudget._limit(self._ceiling(provider), rank) if CONNECTION_BUDGET_ENABLED else self._ceiling(provider)
+                if speculative:
+                    if in_use >= 1 or in_use >= ceiling or float(self._backoff_until.get(key, 0.0)) > time.monotonic():
+                        acquired = False
+                        break
+                    self._in_use[key] = in_use + 1
+                    acquired = True
+                    break
+                if in_use < ceiling:
+                    self._in_use[key] = in_use + 1
+                    acquired = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Provider interactive connection pool busy")
+                self._cond.wait(timeout=min(0.05 if cancel_check is not None else 0.2, remaining))
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._cond:
+                    current = int(self._in_use.get(key, 0))
+                    if current <= 1:
+                        self._in_use.pop(key, None)
+                    else:
+                        self._in_use[key] = current - 1
+                    self._cond.notify_all()
+
+
+_ACCOUNT_CAPACITY = _AccountCapacityLimiter()
+
+
+def run_preview_task(func, *args, perf_mode: str | None = None, perf_stage_prefix: str = "preview",
+                     speculative_cancel: BrowseCancellation | None = None,
+                     provider: dict[str, Any] | None = None, cancel_check=None, rank: int = SLOT_WORK):
+    global _FOREGROUND_PREVIEWS, _BACKGROUND_PREVIEW
+    if speculative_cancel is not None and _ACCOUNT_CAPACITY.in_backoff(provider):
+        return {"deferred": True, "reason": "preview-busy"}
+    with _PREVIEW_ADMISSION_LOCK:
+        if speculative_cancel is not None:
+            permits = getattr(DOWNLOAD_MANAGER, "allows_speculative_connections", None)
+            if _FOREGROUND_PREVIEWS or _BACKGROUND_PREVIEW or not permits or not permits():
+                return {"deferred": True, "reason": "preview-busy"}
+            _BACKGROUND_PREVIEW = speculative_cancel
+            preempt = None
+        else:
+            _FOREGROUND_PREVIEWS += 1
+            preempt = _BACKGROUND_PREVIEW
     submitted = time.perf_counter()
     def _run():
         worker_started = time.perf_counter()
+        _preview_worker_local.rank = rank
         if perf_mode is not None:
             _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, f"{perf_stage_prefix}_executor_wait", (worker_started - submitted) * 1000.0)
         try:
+            if speculative_cancel is not None:
+                speculative_cancel()
             return func(*args)
+        except Exception as exc:
+            if provider is not None and classify_nntp_failure(exc).get("code") == "connection_limit":
+                _ACCOUNT_CAPACITY.note_connection_limit(provider)
+            raise
         finally:
             if perf_mode is not None:
                 _browse_perf_add(_BROWSER_PERF_SERVER, perf_mode, f"{perf_stage_prefix}_worker", (time.perf_counter() - worker_started) * 1000.0)
             _arm_preview_worker_idle_close()
-    return PREVIEW_EXECUTOR.submit(_run).result()
+    try:
+        if preempt is not None:
+            preempt.preempt()
+        with _ACCOUNT_CAPACITY.acquire(provider, speculative=(speculative_cancel is not None),
+                                       cancel_check=speculative_cancel or cancel_check, rank=rank) as admitted:
+            if not admitted:
+                return {"deferred": True, "reason": "preview-busy"}
+            return PREVIEW_EXECUTOR.submit(_run).result()
+    finally:
+        with _PREVIEW_ADMISSION_LOCK:
+            if speculative_cancel is not None:
+                _BACKGROUND_PREVIEW = None
+            else:
+                _FOREGROUND_PREVIEWS -= 1
+
+def _trim_preview_cache(files: list[tuple[float, int, str]]) -> None:
+    """Keep temporary previews under their size limit, oldest first.
+
+    Files written or watched recently stay, because a build or player may need them.
+    """
+    limit = PREVIEW_CACHE_MAX_BYTES
+    try:
+        if shutil.disk_usage(CACHE_DIR).free < PREVIEW_CACHE_LOW_DISK_BYTES:
+            limit //= 8
+    except OSError:
+        pass
+    total, count = sum(size for _stamp, size, _path in files), len(files)
+    if total <= limit and count <= PREVIEW_CACHE_MAX_FILES:
+        return
+    with _preview_lock:
+        used = {os.path.normcase(str(v.get("path", ""))): float(v.get("used", 0) or 0) for v in _preview_tokens.values()}
+    recent = time.time() - PREVIEW_CACHE_IN_USE_SECONDS
+    removed: set[str] = set()
+    for stamp, size, path in sorted(files):
+        if total <= limit * 0.9 and count <= PREVIEW_CACHE_MAX_FILES * 0.9:
+            break
+        key = os.path.normcase(path)
+        if max(stamp, used.get(key, 0.0)) > recent:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            continue
+        total -= size
+        count -= 1
+        removed.add(key)
+    if removed:
+        with _preview_lock:
+            for token in [k for k, v in _preview_tokens.items() if os.path.normcase(str(v.get("path", ""))) in removed]:
+                _preview_tokens.pop(token, None)
+
 
 def cleanup_preview_cache(max_age_hours: int = 12, *, force: bool = False):
     """Rate-limit and background full-preview cache maintenance.
@@ -5949,6 +7724,7 @@ def cleanup_preview_cache(max_age_hours: int = 12, *, force: bool = False):
                     Path(raw_path).unlink(missing_ok=True)
                 except OSError:
                     pass
+            remaining: list[tuple[float, int, str]] = []
             try:
                 entries = list(os.scandir(CACHE_DIR))
             except OSError:
@@ -5960,8 +7736,11 @@ def cleanup_preview_cache(max_age_hours: int = 12, *, force: bool = False):
                     st = entry.stat()
                     if st.st_mtime < cutoff:
                         Path(entry.path).unlink(missing_ok=True)
+                    else:
+                        remaining.append((st.st_mtime, st.st_size, entry.path))
                 except OSError:
                     pass
+            _trim_preview_cache(remaining)
         finally:
             with _PREVIEW_CLEANUP_LOCK:
                 _PREVIEW_CLEANUP_RUNNING = False
@@ -5987,8 +7766,17 @@ class GroupSearchManager:
     CHUNK_SIZE = 5000
     MIN_CHUNK_SIZE = 2500
     MAX_CHUNK_SIZE = 8000
+    MAX_COMPRESSED_CHUNK_SIZE = 32000
     MAX_LANES = 4
     MAX_JOBS = 8
+    # About 1.2 KB each in memory.
+    MAX_MATCH_HEADERS = 200_000
+    MAX_RETAINED_HEADERS = 300_000
+    IDLE_SECONDS = 3600
+    # Post dates can be wrong, so a search ends only after two blocks that are
+    # almost entirely older than the limit, with two days to spare.
+    DATE_SLACK_SECONDS = 2 * 86400
+    OLD_BLOCKS_TO_STOP = 2
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -5997,11 +7785,14 @@ class GroupSearchManager:
     def _public(self, job: dict[str, Any]) -> dict[str, Any]:
         total = max(0, int(job.get("total_headers", 0) or 0))
         scanned = max(0, int(job.get("scanned_headers", 0) or 0))
-        pct = 100.0 if total == 0 and job.get("status") == "completed" else (min(100.0, scanned * 100.0 / total) if total else 0.0)
+        pct = 100.0 if job.get("status") == "completed" and (total == 0 or job.get("reached_date_limit")) else (min(100.0, scanned * 100.0 / total) if total else 0.0)
         return {
+            "reached_date_limit": bool(job.get("reached_date_limit")),
+            "reached_match_limit": bool(job.get("reached_match_limit")),
             "id": job.get("id", ""),
             "provider_id": job.get("provider_id", ""),
             "group": job.get("group", ""),
+            "source": job.get("source", "headers"),
             "query": job.get("query", ""),
             "filters": dict(job.get("filters") or {}),
             "status": job.get("status", "queued"),
@@ -6018,6 +7809,7 @@ class GroupSearchManager:
             "workers": int(job.get("workers", 1) or 1),
             "active_workers": int(job.get("active_workers", 0) or 0),
             "overview_requests": int(job.get("overview_requests", 0) or 0),
+            "compressed_overview_requests": int(job.get("compressed_overview_requests", 0) or 0),
             "retry_count": int(job.get("retry_count", 0) or 0),
             "error": job.get("error", ""),
         }
@@ -6047,12 +7839,19 @@ class GroupSearchManager:
         if kind == "images" and media_kind != "image": return False
         if kind == "videos" and media_kind != "video": return False
         if kind == "media" and media_kind not in {"image", "video"}: return False
+        if kind == "archives":
+            filename_lower = str(media.get("filename") or "").casefold()
+            subject_lower = str(article.get("subject") or "").casefold()
+            is_archive = media_kind == "archive" or bool(
+                re.search(r"(?:\.(?:rar|zip|7z|par2|nfo|sfv|r\d{2,3}|z\d{2,3})|\.part\d+\.rar|\.7z\.\d{3,5})(?:[\"'\s]|$)", filename_lower or subject_lower)
+            )
+            if not is_archive:
+                return False
         poster = str(filters.get("poster") or "").strip().casefold()
         if poster and poster not in str(article.get("from") or "").casefold(): return False
         size = max(0, int(article.get("bytes", 0) or 0))
         min_bytes = max(0, int(filters.get("min_bytes", 0) or 0)); max_bytes = max(0, int(filters.get("max_bytes", 0) or 0))
-        if min_bytes and size < min_bytes: return False
-        if max_bytes and size > max_bytes: return False
+        if not _part_may_fit_size(str(article.get("subject") or ""), article.get("multipart"), size, min_bytes, max_bytes): return False
         exts = filters.get("extensions") or []
         if isinstance(exts, str): exts = [x.strip().lower().lstrip(".") for x in re.split(r"[,\s]+", exts) if x.strip()]
         if exts and str(media.get("extension") or "").lower().lstrip(".") not in {str(x).lower().lstrip(".") for x in exts}: return False
@@ -6063,12 +7862,40 @@ class GroupSearchManager:
         return True
 
     @staticmethod
+    def _only_last_part(article: dict[str, Any], filters: dict[str, Any]) -> bool:
+        """With a size filter, a last part alone does not show that its post matched."""
+        if not (filters.get("min_bytes") or filters.get("max_bytes")):
+            return False
+        multipart = article.get("multipart") or {}
+        return int(multipart.get("total", 0) or 0) > 1 and multipart.get("part") == multipart.get("total")
+
+    @staticmethod
     def _logical_key(article: dict[str, Any]) -> str:
         if article.get("multipart") and article.get("media"):
             return "mp|" + normalize_subject(str(article.get("subject", ""))) + "|" + str(article.get("from", "")).casefold()
         return "single|" + str(article.get("message_id") or article.get("article") or "")
 
+    @classmethod
+    def _block_is_older(cls, dates: list[str], age_days: int) -> bool:
+        sample = dates[::max(1, len(dates) // 60)]
+        stamps = [ts for ts in (cls._article_timestamp({"date": x}) for x in sample) if ts]
+        if len(stamps) < 20:
+            return False
+        cutoff = time.time() - age_days * 86400 - cls.DATE_SLACK_SECONDS
+        return sum(ts < cutoff for ts in stamps) >= len(stamps) * 0.95
+
     def _prune(self):
+        now = time.time()
+        finished = sorted(
+            (j for j in self.jobs.values() if j.get("status") in {"completed", "cancelled", "failed"}),
+            key=lambda j: float(j.get("last_used") or j.get("completed_at") or 0), reverse=True,
+        )
+        kept = 0
+        for position, job in enumerate(finished):
+            kept += int(job.get("match_headers", 0) or 0)
+            idle = now - float(job.get("last_used") or job.get("completed_at") or now)
+            if idle > self.IDLE_SECONDS or (position and kept >= self.MAX_RETAINED_HEADERS):
+                self.jobs.pop(str(job.get("id")), None)
         if len(self.jobs) < self.MAX_JOBS:
             return
         candidates = sorted(
@@ -6098,10 +7925,45 @@ class GroupSearchManager:
                 "matches": [], "grouped_cache": None, "started_at": time.time(), "completed_at": 0, "error": "",
                 "cancel_event": threading.Event(), "clients": set(),
                 "workers": 1, "active_workers": 0, "overview_requests": 0, "retry_count": 0,
+                "reached_date_limit": False, "reached_match_limit": False, "last_used": time.time(),
             }
             self.jobs[job_id] = job
         threading.Thread(target=self._run, args=(job_id,), name=f"group-search-{job_id[:6]}", daemon=True).start()
         return self._public(job)
+
+    def import_indexed_images(self, provider_id: str, group: str, nzbs: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        """Build a gallery from NZB message IDs without submitting downloads."""
+        provider_by_id(provider_id)
+        if not re.fullmatch(r"[A-Za-z0-9_.+\-]{1,300}", group):
+            raise ValueError("Choose a valid newsgroup for the photo NZBs")
+        group_key = group.casefold()
+        indexed: dict[str, dict[str, Any]] = {}
+        for nzb in nzbs:
+            for entry in nzb["files"]:
+                if entry["media"]["kind"] != "image" or not any(g.casefold() == group_key for g in entry["groups"]):
+                    continue
+                segments = entry["segments"]
+                parts = {segment["part"] for segment in segments}
+                multipart = multipart_info(entry["subject"]) if "yenc" in entry["subject"].casefold() else None
+                expected = multipart["total"] if multipart else len(parts)
+                if len(segments) != expected or len(parts) != expected or max(parts) != expected:
+                    continue
+                indexed.setdefault(entry["message_id"], {**entry, "group": group,
+                                   "complete": True, "segment_count": expected, "segment_total": expected})
+        if not indexed:
+            raise ValueError(f"The selected NZBs have no complete image references for {group}")
+        rows = sorted(indexed.values(), key=self._article_timestamp, reverse=True)
+        now = time.time()
+        with self.lock:
+            self._prune()
+            if len(self.jobs) >= self.MAX_JOBS:
+                raise ValueError("Too many searches are active to open a photo gallery")
+            job_id = secrets.token_hex(10)
+            job = {"id": job_id, "provider_id": provider_id, "group": group, "source": "nzb",
+                   "status": "completed", "filters": {"kind": "images"}, "started_at": now,
+                   "completed_at": now, "match_keys": set(indexed), "grouped_cache": rows}
+            self.jobs[job_id] = job
+            return self._public(job)
 
     def _run(self, job_id: str):
         with self.lock:
@@ -6110,24 +7972,38 @@ class GroupSearchManager:
             job["status"] = "scanning"
             provider_id, group, query = job["provider_id"], job["group"], job["query"]
             filters = dict(job.get("filters") or {})
-            quick_filter = {"query": query, "poster": filters.get("poster", ""),
+            look_for_images = filters.get("kind") == "images"
+            quick_filter = {"query": query, "poster": filters.get("poster", ""), "images_only": look_for_images,
                             "min_bytes": filters.get("min_bytes", 0), "max_bytes": filters.get("max_bytes", 0)}
             cancel_event = job["cancel_event"]
         stop_event = threading.Event()
+        # Enough was found. Lanes finish the block they are reading, then stop.
+        enough = threading.Event()
+        age_days = int(filters.get("age_days", 0) or 0)
+        old_blocks = [0]
         errors: list[BaseException] = []
         errors_lock = threading.Lock()
         cursor_lock = threading.Lock()
         cursor = [0]
         low = 0
-        password = ""
+
+        def wait_for_slot() -> ConnectionSlot:
+            """Wait as long as needed. Stopping the search ends the wait."""
+            def check_stop():
+                if cancel_event.is_set() or stop_event.is_set():
+                    raise NntpError("Search stopped")
+            slot = CONNECTION_BUDGET.slot(provider, SLOT_SEARCH, wait=float("inf"))
+            slot.take(check_stop)
+            return slot
 
         def connect_client() -> NntpClient:
+            slot = wait_for_slot()
             started = time.perf_counter()
-            c = NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)),
-                           provider.get("username", ""), password, timeout=15.0, probe_capabilities=False)
+            c = browse_client(provider, slot=slot, timeout=15.0, probe_capabilities=look_for_images)
             try:
-                c.connect()
-                c.group(group)
+                with _track_interactive_client(str(provider.get("id") or ""), c):
+                    c.connect()
+                    c.group(group)
                 DIAGNOSTICS.provider_result(provider.get('host',''), int(provider.get('port',563)),
                                             ok=True, latency_ms=(time.perf_counter()-started)*1000)
                 return c
@@ -6152,6 +8028,7 @@ class GroupSearchManager:
             client: NntpClient | None = None
             acquired = False
             chunk = self.CHUNK_SIZE
+            allow_compressed = look_for_images
             try:
                 # A global cap prevents simultaneous search jobs multiplying the
                 # provider connection count; polling makes cancellation immediate.
@@ -6161,7 +8038,13 @@ class GroupSearchManager:
                         break
                 if not acquired: return
                 with self.lock: job["active_workers"] += 1
-                while not (cancel_event.is_set() or stop_event.is_set()):
+                while not (cancel_event.is_set() or stop_event.is_set() or enough.is_set()):
+                    if client is not None and getattr(client, "slot", None) is not None and client.slot.wanted():
+                        # A small account: let the waiting page or thumbnail go first.
+                        with self.lock: job["clients"].discard(client)
+                        try: client.close()
+                        except Exception: pass
+                        client = None
                     with cursor_lock:
                         if cursor[0] < low: break
                         end = cursor[0]
@@ -6170,24 +8053,36 @@ class GroupSearchManager:
                     raw: list[dict[str, Any]] | None = None
                     last_error: Exception | None = None
                     elapsed = 0.0
+                    used_compression = False
                     for attempt in range(3):
                         if cancel_event.is_set() or stop_event.is_set(): break
+                        dates: list[str] = []
+                        block_filter = {**quick_filter, "dates": dates} if age_days else quick_filter
                         try:
                             if client is None:
                                 client = connect_client()
                                 with self.lock: job["clients"].add(client)
                             started = time.perf_counter()
+                            if allow_compressed and any(cap.split(" ", 1)[0].upper() == "XZVER" for cap in client.capabilities):
+                                raw = client.compressed_overview(start, end, search_filter=block_filter)
+                                used_compression = raw is not None
+                                allow_compressed = used_compression
                             # Adaptive increases are safe only with a bounded
                             # fallback to the proven 5,000-header request size.
-                            if attempt > 0 and end - start + 1 > self.CHUNK_SIZE:
-                                raw = client.overview_chunked(start, end, chunk_size=self.CHUNK_SIZE, search_filter=quick_filter)
-                            else:
-                                raw = client.overview(start, end, search_filter=quick_filter)
+                            if raw is None:
+                                if end - start + 1 > (self.CHUNK_SIZE if attempt else self.MAX_CHUNK_SIZE):
+                                    raw = client.overview_chunked(start, end, chunk_size=self.CHUNK_SIZE, search_filter=block_filter)
+                                else:
+                                    raw = client.overview(start, end, search_filter=block_filter)
                             elapsed = time.perf_counter() - started
-                            with self.lock: job["overview_requests"] += 1
+                            with self.lock:
+                                job["overview_requests"] += 1
+                                if used_compression:
+                                    job["compressed_overview_requests"] = job.get("compressed_overview_requests", 0) + 1
                             break
                         except Exception as exc:
                             last_error = exc
+                            allow_compressed = False
                             if client is not None:
                                 with self.lock: job["clients"].discard(client)
                                 try: client.close()
@@ -6207,12 +8102,23 @@ class GroupSearchManager:
                         job["matches"].extend(found)
                         job["grouped_cache"] = None
                         job["match_headers"] += len(found)
-                        job["match_keys"].update(self._logical_key(article) for article in found)
+                        job["match_keys"].update(self._logical_key(article) for article in found if not self._only_last_part(article, filters))
                         # Progress counts probed article-number positions, including
                         # unavailable numbers; no range is omitted or double counted.
                         job["scanned_headers"] += end - start + 1
-                    if elapsed < 1.5 and chunk < self.MAX_CHUNK_SIZE:
-                        chunk = min(self.MAX_CHUNK_SIZE, chunk + 1000)
+                        if age_days and self._block_is_older(dates, age_days):
+                            old_blocks[0] += 1
+                            if old_blocks[0] >= self.OLD_BLOCKS_TO_STOP:
+                                job["reached_date_limit"] = True
+                                enough.set()
+                        if job["match_headers"] >= self.MAX_MATCH_HEADERS:
+                            job["reached_match_limit"] = True
+                            enough.set()
+                    max_chunk = self.MAX_COMPRESSED_CHUNK_SIZE if used_compression else self.MAX_CHUNK_SIZE
+                    growth = 4000 if used_compression else 1000
+                    chunk = min(chunk, max_chunk)
+                    if elapsed < 1.5 and chunk < max_chunk:
+                        chunk = min(max_chunk, chunk + growth)
                     elif elapsed > 5.0 and chunk > self.MIN_CHUNK_SIZE:
                         chunk = max(self.MIN_CHUNK_SIZE, chunk // 2)
             except Exception as exc:
@@ -6232,7 +8138,6 @@ class GroupSearchManager:
 
         try:
             provider = provider_by_id(provider_id)
-            password = unprotect_secret(provider.get("password_protected", ""))
             if cancel_event.is_set():
                 with self.lock: job["status"] = "cancelled"; job["completed_at"] = time.time()
                 return
@@ -6265,7 +8170,7 @@ class GroupSearchManager:
             if errors: raise errors[0]
             with self.lock:
                 job["status"] = "cancelled" if cancel_event.is_set() else "completed"
-                if not cancel_event.is_set(): job["scanned_headers"] = total
+                if not cancel_event.is_set() and not enough.is_set(): job["scanned_headers"] = total
                 job["completed_at"] = time.time()
         except Exception as exc:
             DIAGNOSTICS.event("error", "search", str(exc), provider_id=provider_id, group=group)
@@ -6308,15 +8213,19 @@ class GroupSearchManager:
             if not job:
                 raise ValueError("Search job not found")
             public = self._public(job)
+            job["last_used"] = time.time()
+            sizes = (int((job.get("filters") or {}).get("min_bytes", 0) or 0), int((job.get("filters") or {}).get("max_bytes", 0) or 0))
             terminal = job.get("status") in {"completed", "cancelled", "failed"}
             cached_grouped = job.get("grouped_cache") if terminal else None
             raw = [] if cached_grouped is not None else list(job.get("matches", []))
-        grouped = list(cached_grouped) if cached_grouped is not None else group_articles(raw)
+        grouped = list(cached_grouped) if cached_grouped is not None else [x for x in group_articles(raw) if _post_fits_size(x, *sizes)]
         if terminal and cached_grouped is None:
             with self.lock:
                 current = self.jobs.get(job_id)
                 if current is not None and current.get("status") in {"completed", "cancelled", "failed"}:
                     current["grouped_cache"] = list(grouped)
+                    # The grouped copy replaces the raw one.
+                    current["matches"] = []
         total = len(grouped)
         page_count = max(1, (total + page_size - 1) // page_size) if total else 0
         if page_count:
@@ -6338,7 +8247,7 @@ class GroupSearchManager:
 
 def normalize_search_filters(filters: dict[str, Any] | None) -> dict[str, Any]:
     f = dict(filters or {}); kind = str(f.get("kind") or "all").lower()
-    if kind not in {"all", "images", "videos", "media"}: kind = "all"
+    if kind not in {"all", "images", "videos", "media", "archives"}: kind = "all"
     def n(name):
         try: return max(0, int(f.get(name, 0) or 0))
         except Exception: return 0
@@ -7494,6 +9403,11 @@ def download_failure_info(exc: Exception) -> dict[str, Any]:
 def _find_local_tool(names: Iterable[str]) -> str | None:
     """Find an optional post-processing executable without installing anything."""
     for name in names:
+        if PORTABLE:
+            tool = PORTABLE.path(USER_ROOT / 'tools' / Path(name).name)
+            if tool.is_file():
+                return str(tool)
+            continue
         local = APP_DIR / name
         if local.exists() and local.is_file():
             return str(local)
@@ -7509,7 +9423,7 @@ def _windows_tool_candidates(relative_paths: Iterable[str]) -> Iterable[Path]:
     this simply lets it reuse tools the user already has (including SABnzbd's
     bundled command-line helpers) without requiring PATH changes.
     """
-    if os.name != "nt":
+    if PORTABLE or os.name != "nt":
         return []
     roots: list[Path] = []
     for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
@@ -7578,6 +9492,8 @@ def _unrar_path() -> str | None:
     )))
 
 def _ensure_managed_unrar_tool(*, force: bool = False) -> str | None:
+    if PORTABLE:
+        return None
     """Provision RARLAB's official UnRAR x64 into NewzDeck's managed tools.
 
     The official RARLAB self-extracting UnRAR package is downloaded directly on
@@ -8163,6 +10079,206 @@ def parse_nzb_bytes(raw: bytes, source_name: str = 'Imported NZB') -> dict[str, 
 
 _nzb_inspect_lock = threading.Lock()
 _nzb_inspect_tokens: dict[str, dict[str, Any]] = {}
+_archive_recovery_lock = threading.Lock()
+_archive_recovery_reviews: dict[str, dict[str, Any]] = {}
+_ARCHIVE_RECOVERY_LEDGER = DATA_DIR / 'archive-recovery.sqlite3'
+_ARCHIVE_RECOVERY_RECEIPT_DAYS = 7
+
+
+def _archive_recovery_ledger_path() -> Path:
+    path = PORTABLE.path(_ARCHIVE_RECOVERY_LEDGER, within='data') if PORTABLE else _ARCHIVE_RECOVERY_LEDGER
+    if PORTABLE:
+        for suffix in ('-journal', '-wal', '-shm'):
+            PORTABLE.path(path.with_name(path.name + suffix), within='data')
+    return path
+
+
+@contextmanager
+def _archive_recovery_ledger():
+    path = _archive_recovery_ledger_path()
+    try:
+        with closing(sqlite3.connect(path, timeout=2)) as connection, connection:
+            connection.execute('''CREATE TABLE IF NOT EXISTS submissions (
+                token TEXT PRIMARY KEY, content TEXT NOT NULL UNIQUE, selection TEXT NOT NULL,
+                created INTEGER NOT NULL, receipt TEXT
+            )''')
+            yield connection
+    except sqlite3.Error as error:
+        raise SettingsConflict('The recovery confirmation could not be saved or checked. Review Downloads before retrying.') from error
+
+
+def _archive_recovery_saved_receipt(token: str, selection_key: str) -> dict[str, Any] | None:
+    if not _archive_recovery_ledger_path().exists():
+        return None
+    with _archive_recovery_ledger() as connection:
+        row = connection.execute('SELECT selection, receipt FROM submissions WHERE token = ? AND created >= ?',
+                                 (token, int(time.time()) - _ARCHIVE_RECOVERY_RECEIPT_DAYS * 86400)).fetchone()
+    if row is None:
+        return None
+    if row[0] != selection_key:
+        raise SettingsConflict('This recovery review has a different saved selection. Check Downloads before starting another.')
+    if row[1] is None:
+        raise SettingsConflict('A recovery submission is still pending or was interrupted. Check Downloads before retrying.')
+    return json.loads(row[1])
+
+
+def _archive_recovery_reserve(token: str, selection_key: str, files: list[dict[str, Any]], group: str) -> dict[str, Any] | None:
+    volumes = sorted(tuple(normalize_nzb_message_id(part['message_id']) for part in file['segments']) for file in files)
+    content = hashlib.sha256(json.dumps([group.casefold(), volumes], separators=(',', ':')).encode()).hexdigest()
+    now = int(time.time())
+    with _archive_recovery_ledger() as connection:
+        connection.execute('DELETE FROM submissions WHERE created < ?', (now - _ARCHIVE_RECOVERY_RECEIPT_DAYS * 86400,))
+        existing = connection.execute('SELECT receipt FROM submissions WHERE content = ?', (content,)).fetchone()
+        if existing is not None:
+            if existing[0] is None:
+                raise SettingsConflict('These volumes have a recent unconfirmed submission. Check Downloads before queueing them again.')
+            return {**json.loads(existing[0]), 'already_queued': True}
+        connection.execute('INSERT INTO submissions VALUES (?, ?, ?, ?, NULL)', (token, content, selection_key, now))
+    return None
+
+
+def _archive_recovery_record_receipt(token: str, result: dict[str, Any]) -> dict[str, Any]:
+    # Only status and job IDs are needed to recognise an accepted submission.
+    # The NZB, passwords, path and file titles stay with the download engine.
+    receipt = {
+        'ok': bool(result.get('ok')),
+        'collection_id': str(result.get('collection_id') or ''),
+        'added': [{'id': str(item['id'])} for item in result.get('added', []) if isinstance(item, dict) and item.get('id')],
+        'duplicate_count': len(result.get('duplicates', [])),
+        'skipped_count': len(result.get('skipped', [])),
+        'warning_count': len(result.get('warnings', [])),
+        'pending_engine_handoff': bool(result.get('pending_engine_handoff')),
+    }
+    with _archive_recovery_ledger() as connection:
+        connection.execute('UPDATE submissions SET receipt = ? WHERE token = ?', (json.dumps(receipt), token))
+    return receipt
+
+
+def _archive_recovery_release(token: str) -> None:
+    """Delete an unconfirmed reservation when pre-submission validation failed cleanly."""
+    if not _archive_recovery_ledger_path().exists():
+        return
+    with _archive_recovery_ledger() as connection:
+        connection.execute('DELETE FROM submissions WHERE token = ? AND receipt IS NULL', (token,))
+
+def _archive_recovery_provider_revision() -> str:
+    configuration = get_providers()
+    return hashlib.sha256(json.dumps(configuration, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _archive_segment_identity(parts: list[dict[str, Any]]) -> dict[int, str] | None:
+    slots: dict[int, str] = {}
+    for part in parts:
+        if not isinstance(part, dict):
+            return None
+        ordinal = part.get('part')
+        message_id = normalize_nzb_message_id(part.get('message_id'))
+        if type(ordinal) is not int or not 0 < ordinal <= 100000 or not re.fullmatch(r'<[!-;=?-~]{1,250}>', message_id):
+            return None
+        if ordinal in slots:
+            return None
+        slots[ordinal] = message_id
+    if len(set(slots.values())) != len(slots):
+        return None
+    return slots
+
+
+def archive_nearby_candidates(anchor: dict[str, Any] | None, rows: list[dict[str, Any]],
+                              known: dict[int, str]) -> list[dict[str, Any]]:
+    if not anchor or not anchor.get('multipart'):
+        return []
+    part = anchor['multipart']
+    total = part['total']
+    if total <= len(known) or known.get(part['part']) != normalize_nzb_message_id(anchor['message_id']):
+        return []
+    stem = normalize_subject(anchor['subject'])
+    poster = email.utils.parseaddr(anchor['from'])[1].casefold()
+    try:
+        posted_at = email.utils.parsedate_to_datetime(anchor['date']).timestamp()
+    except (ValueError, OverflowError, AttributeError, OSError):
+        return []
+    if not stem or not poster:
+        return []
+    candidates: dict[int, set[str]] = {}
+    for row in rows:
+        position = row.get('multipart') or {}
+        number = position.get('part')
+        if position.get('total') != total or not isinstance(number, int) or not 0 < number <= total or number in known:
+            continue
+        if (normalize_subject(row['subject']) != stem or email.utils.parseaddr(row['from'])[1].casefold() != poster):
+            continue
+        try:
+            date = email.utils.parsedate_to_datetime(row['date']).timestamp()
+        except (ValueError, OverflowError, AttributeError, OSError):
+            continue
+        if abs(date - posted_at) > 21600:
+            continue
+        identity = normalize_nzb_message_id(row['message_id'])
+        if re.fullmatch(r'<[!-;=?-~]{1,250}>', identity):
+            candidates.setdefault(number, set()).add(identity)
+    return [{'part': ordinal, 'message_id': next(iter(ids))} for ordinal, ids in sorted(candidates.items()) if len(ids) == 1][:32]
+
+
+def _archive_recovery_matches(files: list[dict[str, Any]], volumes: list, group: str) -> list[dict[str, Any]]:
+    known: dict[str, set[int]] = {}
+    expected: dict[int, tuple[int, dict[int, str]]] = {}
+    for index, volume in enumerate(volumes):
+        if not isinstance(volume, dict) or not isinstance(volume.get('segments'), list):
+            raise ValueError('Invalid archive volume evidence')
+        total = volume.get('total')
+        slots = _archive_segment_identity(volume['segments'])
+        if not slots or type(total) is not int or not len(slots) < total <= 100000 or max(slots) > total:
+            continue
+        expected[index] = (total, slots)
+        for message_id in slots.values():
+            known.setdefault(message_id, set()).add(index)
+    matches = []
+    for index, entry in enumerate(files):
+        if group not in entry.get('groups', []) or entry.get('is_par2') or entry.get('is_auxiliary'):
+            continue
+        slots = _archive_segment_identity(entry['segments'])
+        if not slots or len(slots) != max(slots):
+            continue
+        candidates = {match for message_id in slots.values() for match in known.get(message_id, ())}
+        if len(candidates) != 1:
+            continue
+        candidate = next(iter(candidates))
+        total, observed = expected[candidate]
+        if len(slots) == total and all(slots.get(ordinal) == mid for ordinal, mid in observed.items()):
+            matches.append({'index': index, 'volume': candidate, 'known': len(observed), 'additional': total - len(observed)})
+    duplicate_volumes = Counter(match['volume'] for match in matches)
+    return [match for match in matches if duplicate_volumes[match['volume']] == 1]
+
+
+def _archive_recovery_candidates(files: list[dict[str, Any]], volumes: list, group: str, matched_indices: set[int]) -> list[dict[str, Any]]:
+    stems: set[str] = set()
+    filenames: set[str] = set()
+    for volume in volumes:
+        if not isinstance(volume, dict):
+            continue
+        fname = str(volume.get('filename') or '').strip().casefold()
+        if fname:
+            filenames.add(fname)
+            stem = re.sub(r'(?:\.part\d+\.rar|\.r\d{2,3}|\.z\d{2,3}|\.7z\.\d{3,5}|\.(?:rar|zip|7z))$', '', fname, flags=re.I)
+            if len(stem) >= 4:
+                stems.add(stem)
+    if not filenames and not stems:
+        return []
+    candidates: list[dict[str, Any]] = []
+    for index, entry in enumerate(files):
+        if index in matched_indices or group not in entry.get('groups', []) or entry.get('is_par2') or entry.get('is_auxiliary'):
+            continue
+        media = entry.get('media') or {}
+        entry_name = str(media.get('filename') or '').strip().casefold()
+        if not entry_name:
+            continue
+        entry_stem = re.sub(r'(?:\.part\d+\.rar|\.r\d{2,3}|\.z\d{2,3}|\.7z\.\d{3,5}|\.(?:rar|zip|7z))$', '', entry_name, flags=re.I)
+        if entry_name in filenames or (entry_stem and entry_stem in stems):
+            candidates.append({
+                'index': index,
+                'reason': 'Matching filename in same newsgroup (different Message-IDs — possible repost)',
+            })
+    return candidates[:100]
 
 def _nzb_inspect_store(parsed: dict[str, Any], source_name: str) -> str:
     token = secrets.token_hex(16)
@@ -8186,11 +10302,17 @@ def _nzb_inspect_get(token: str, consume: bool = False) -> dict[str, Any]:
 
 class DownloadManager:
     """Persistent background queue with concurrent files and parallel NNTP segments."""
+    def allows_speculative_connections(self) -> bool:
+        with self.lock:
+            return not self.shutdown_event.is_set() and not self.active_jobs
+
     def __init__(self):
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.shutdown_event = threading.Event()
         raw = json_read(DOWNLOADS_FILE, {"paused": False, "jobs": []})
+        if PORTABLE:
+            raw = PORTABLE.download_state(raw, encode=False)
         self.paused = bool(raw.get("paused", False)) if isinstance(raw, dict) else False
         self.jobs = raw.get("jobs", []) if isinstance(raw, dict) and isinstance(raw.get("jobs", []), list) else []
         raw_collections = raw.get("collections", {}) if isinstance(raw, dict) else {}
@@ -8407,10 +10529,11 @@ class DownloadManager:
     def _save(self):
         with self.lock:
             self._reconcile_statistics_locked()
-            json_write_compact(DOWNLOADS_FILE, {
+            state = {
                 "paused": self.paused, "concurrent_downloads": self.concurrent_downloads,
                 "jobs": self.jobs, "collections": self.collections, "statistics": self.statistics,
-            })
+            }
+            json_write_compact(DOWNLOADS_FILE, PORTABLE.download_state(state, encode=True) if PORTABLE else state)
             self._last_hot_save_ts = time.monotonic()
 
     def _save_hot(self, min_interval: float = DOWNLOAD_PROGRESS_PERSIST_INTERVAL) -> bool:
@@ -9557,7 +11680,15 @@ class DownloadManager:
                 candidates, effective_limit = self._queue_item_launch_plan_locked(owner_key) if owner_key else ([], 0)
                 owner_active = sum(1 for jid in self.active_jobs if self._queue_item_key(self._find_job(jid)) == owner_key) if owner_key else 0
                 slots = max(0, effective_limit - owner_active)
-                for job in candidates[:slots]:
+                launching = candidates[:slots]
+                if PORTABLE and launching:
+                    locked = {str(p['id']) for p in get_providers()
+                              if p.get('password_protected') and not unprotect_secret(p['password_protected'])}
+                    for job in launching:
+                        if str(job.get('provider_id')) in locked:
+                            job['status_detail'] = 'Re-enter the provider password to resume this portable download'
+                    launching = [job for job in launching if str(job.get('provider_id')) not in locked]
+                for job in launching:
                     job["status"] = "downloading"
                     job["started_ts"] = time.time()
                     job["speed_bps"] = 0
@@ -9582,7 +11713,7 @@ class DownloadManager:
                     self.job_run_tokens[job_id] = run_token
                     future = self.job_executor.submit(self._run_job, job_id, cancel_event, run_token)
                     self.active_jobs[job_id] = future
-                if candidates[:slots] or retry_ready or stale_abort:
+                if launching or retry_ready or stale_abort:
                     self._save()
             if stale_abort:
                 abort_download_jobs(stale_abort)
@@ -9907,6 +12038,8 @@ class DownloadManager:
                 folder = folder / ("Images" if job.get("kind") == "image" else "Videos" if job.get("kind") == "video" else "Other")
             elif mode == "newsgroup_kind":
                 folder = folder / safe_folder_name(job.get("group") or "Newsgroup") / ("Images" if job.get("kind") == "image" else "Videos" if job.get("kind") == "video" else "Other")
+        if PORTABLE:
+            folder = PORTABLE.path(folder, within='downloads')
         folder.mkdir(parents=True, exist_ok=True)
         base = folder / safe_download_name(filename)
         stem, suffix = base.stem, base.suffix
@@ -10165,6 +12298,9 @@ class DownloadManager:
 
         temp = dest.with_suffix(dest.suffix + f".{job['id']}.part")
         scratch = DOWNLOAD_TEMP_DIR / str(job["id"])
+        if PORTABLE:
+            PORTABLE.path(temp, within='downloads')
+            PORTABLE.path(scratch, within='download-temp')
         scratch.mkdir(parents=True, exist_ok=True)
         journal_path = scratch / "resume-v4.jsonl"
         fallback_dir = scratch / "fallback"
@@ -11613,14 +13749,14 @@ class DownloadManager:
         """Finish a flat native NZB without flattening its active staging files."""
         if not targets or any(not bool(j.get("flat_output_requested")) for j in targets):
             return
-        rec = targets[0]
-        plan = dict(rec.get("flat_output_plan") or {})
+        plan = next((dict(job['flat_output_plan']) for job in targets if job.get('flat_output_plan')), {})
         def save_plan(updated: dict[str, str]) -> None:
             with self.lock:
                 for job in targets:
                     job["flat_output_plan"] = dict(updated)
+                    job["flat_output_staging"] = str(parent)
                 self._save()
-        finalized = flatten_completed_folder(parent, DOWNLOAD_DIR, plan, save_plan)
+        finalized = flatten_completed_folder(parent, DOWNLOAD_DIR, plan, save_plan, windows_rename=bool(PORTABLE))
         with self.lock:
             for job in targets:
                 original = Path(str(job.get("path") or ""))
@@ -11651,6 +13787,20 @@ class DownloadManager:
         try:
             check_cancel()
             password = self.post_passwords.get(key, "")
+            journal = next((job for job in targets if job.get("flat_output_plan") and not job.get("flat_output_done")), None)
+            if journal and all(job.get("flat_output_requested") for job in targets):
+                parent = journal.get("flat_output_staging")
+                if not parent:
+                    staged = [str(Path(job["path"]).parent) for job in targets if job.get("path")]
+                    parent = os.path.commonpath(staged) if staged else ""
+                if parent:
+                    try:
+                        self._finalize_flat_native_output(targets, Path(parent))
+                    except Exception as exc:
+                        set_state("needs_attention", 100, "Completed files preserved: " + str(exc)[:240])
+                        return
+                    set_state("completed", 100, "Recovered finalized files in the Download Folder")
+                    return
             paths = [Path(str(j.get("path") or "")) for j in targets]
             paths = [p for p in paths if p.exists() and p.is_file()]
             if not paths:
@@ -11993,13 +14143,26 @@ class DownloadManager:
             self._after_download_completed(job)
 
     def stop(self):
-        self.shutdown_event.set()
-        self.wake.set()
         with self.lock:
+            self.shutdown_event.set()
+            if PORTABLE:
+                requeued = False
+                for event in self.job_cancel_events.values():
+                    event.set()
+                for job_id in self.active_jobs:
+                    job = self._find_job(job_id)
+                    if job and job.get('status') == 'downloading':
+                        self.job_run_tokens.pop(job_id, None)
+                        job.update(status='queued', transfer_phase='queued', speed_bps=0, connections_used=0,
+                                   status_detail='Will resume when NewzDeck Portable restarts')
+                        requeued = True
+                if requeued:
+                    self._save()
             for event in self.post_cancel_events.values():
                 event.set()
             for event in self.direct_unpack_cancel_events.values():
                 event.set()
+        self.wake.set()
         self.direct_unpack_wake.set()
         try:
             self.job_executor.shutdown(wait=False, cancel_futures=True)
@@ -12032,7 +14195,8 @@ def preview_error_info(exc: Exception) -> dict[str, Any]:
         return {'error': text, 'error_code': 'media_not_previewable', 'error_label': 'Media is not previewable', 'retryable': False}
     if 'video sample contained no data' in low:
         return {'error': text, 'error_code': 'video_sample_empty', 'error_label': 'Video sample contained no data', 'retryable': False}
-    if 'unavailable' in low or '430' in low or '423' in low or 'no such article' in low:
+    # Only a code on its own counts. A file name may contain 430 too.
+    if 'unavailable' in low or re.search(r'(?<![0-9a-z])(430|423)(?![0-9a-z])', low) or 'no such article' in low:
         return {'error': text, 'error_code': 'article_missing', 'error_label': 'Article missing', 'retryable': False}
     if 'incomplete' in low or ('parts' in low and 'missing' in low):
         return {'error': text, 'error_code': 'multipart_incomplete', 'error_label': 'Multipart post incomplete', 'retryable': False}
@@ -12105,7 +14269,7 @@ def image_dimensions(path: Path) -> tuple[int, int] | None:
     return None
 
 def video_metadata(path: Path) -> dict[str, Any]:
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = _find_local_tool(("ffprobe.exe",)) if PORTABLE else shutil.which("ffprobe")
     if not ffprobe:
         ffmpeg = _ffmpeg_path()
         if ffmpeg:
@@ -12154,7 +14318,10 @@ def unique_download_path(filename: str) -> Path:
 
 class AutomationManager:
     def __init__(self):
-        self.lock = threading.RLock(); self.stop = threading.Event(); self.file_state: dict[str, tuple[int,float,int]] = {}; self.completed_seen: set[str] = set()
+        self.lock = threading.RLock(); self.stop = threading.Event(); self.file_state: dict[str, list[int]] = {}; self.completed_seen: set[str] = set()
+        self.watch_cleanup_file = DATA_DIR / 'watch-cleanup.json'
+        pending_cleanup = json_read(self.watch_cleanup_file, {})
+        self.watch_cleanup = pending_cleanup if isinstance(pending_cleanup, dict) else {}
         self.watch_imported = 0; self.watch_failed = 0; self.last_watch_message = ''; self.last_watch_ts = 0.0; self.last_media_auto_check = 0.0
         self.watch_scan_cursor = 0
         self.last_media_notification_ts = time.time()
@@ -12183,13 +14350,15 @@ class AutomationManager:
         candidates = providers_for_purpose('downloads')
         return str(candidates[0].get('id') or '') if candidates else ''
     def _watch_once(self):
-        settings = json_read(SETTINGS_FILE, {}); settings = settings if isinstance(settings, dict) else {}
+        settings = _download_settings_snapshot()
         if not bool(settings.get('watch_folder_enabled',False)): return
-        folder = Path(str(settings.get('watch_folder') or DEFAULT_WATCH_FOLDER)).expanduser(); folder.mkdir(parents=True, exist_ok=True)
+        folder = _managed_folder(str(settings.get('watch_folder') or ''), Path(DEFAULT_WATCH_FOLDER), 'watch-nzb')
+        folder.mkdir(parents=True, exist_ok=True)
         provider_id = self._provider_id(settings)
         if not provider_id: return
         all_paths = sorted(folder.glob('*.nzb'))
-        entries = [(path, str(path.resolve()).casefold()) for path in all_paths]
+        folder_key = (PORTABLE.stored_path(folder, within='watch-nzb') if PORTABLE else str(folder.resolve())).casefold()
+        entries = [(path, f'{folder_key}|{path.name.casefold()}') for path in all_paths]
         live = {key for _, key in entries}
         if entries:
             start = self.watch_scan_cursor % len(entries)
@@ -12199,41 +14368,78 @@ class AutomationManager:
             scan = []
             self.watch_scan_cursor = 0
         for path, key in scan:
-            try: st=path.stat()
-            except OSError: continue
-            prior=self.file_state.get(key); stable=(prior is not None and prior[0]==st.st_size and abs(prior[1]-st.st_mtime)<0.001)
-            self.file_state[key]=(st.st_size,st.st_mtime,(prior[2]+1 if stable else 0) if prior else 0)
-            if not stable or self.file_state[key][2] < 1: continue
             try:
-                raw=path.read_bytes()
-                if not raw or len(raw)>100*1024*1024: raise ValueError('NZB must be between 1 byte and 100 MB')
-                parsed=parse_nzb_bytes(raw,path.name); parsed['source_name']=path.name; parsed['automation_source']='watch_folder'
-                selected=recommended_nzb_indices(parsed)
-                if not selected: raise ValueError('No recommended payload files were found in the NZB')
-                result=DOWNLOAD_MANAGER.add_nzb_selection(provider_id,parsed,selected,str(parsed.get('name') or path.stem))
-                processed=folder/'Processed'; processed.mkdir(exist_ok=True)
-                target=processed/path.name; n=2
-                while target.exists(): target=processed/f'{path.stem} ({n}){path.suffix}'; n+=1
-                if bool(settings.get('watch_archive_processed',DEFAULT_WATCH_ARCHIVE_PROCESSED)): shutil.move(str(path),str(target))
-                else: path.unlink(missing_ok=True)
-                with self.lock: self.watch_imported+=1; self.last_watch_message=f"Imported {path.name} ({len(result.get('added') or [])} files)"; self.last_watch_ts=time.time()
-                DIAGNOSTICS.event('info','watch-folder',self.last_watch_message,source=str(path)); self.file_state.pop(key,None)
+                if PORTABLE:
+                    PORTABLE.path(path, within='watch-nzb')
+                    PORTABLE.path(folder / 'Processed' / path.name, within='watch-nzb')
+                    PORTABLE.path(folder / 'Failed' / path.name, within='watch-nzb')
+                st=path.stat()
+            except (OSError, ValueError): continue
+            occurrence = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+            imported = self.watch_cleanup.get(key) == occurrence
+            stable = self.file_state.get(key) == occurrence
+            self.file_state[key] = occurrence
+            if not imported and not stable:
+                continue
+            try:
+                if not imported:
+                    if not 0 < st.st_size <= 100*1024*1024:
+                        raise ValueError('NZB must be between 1 byte and 100 MB')
+                    raw = path.read_bytes()
+                    checked = path.stat()
+                    if occurrence != [checked.st_dev, checked.st_ino, checked.st_size, checked.st_mtime_ns]:
+                        continue
+                    parsed=parse_nzb_bytes(raw,path.name); parsed['source_name']=path.name; parsed['automation_source']='watch_folder'
+                    selected=recommended_nzb_indices(parsed)
+                    if not selected: raise ValueError('No recommended payload files were found in the NZB')
+                    result=DOWNLOAD_MANAGER.add_nzb_selection(provider_id,parsed,selected,str(parsed.get('name') or path.stem))
+                    self.watch_cleanup[key] = occurrence
+                    imported = True
+                    with self.lock: self.watch_imported+=1; self.last_watch_message=f"Imported {path.name} ({len(result.get('added') or [])} files)"; self.last_watch_ts=time.time()
+                    DIAGNOSTICS.event('info','watch-folder',self.last_watch_message,source=str(path))
+                # Persist the successful submission before retrying the archive/delete.
+                json_write_compact(self.watch_cleanup_file, self.watch_cleanup)
+                checked = path.stat()
+                if occurrence != [checked.st_dev, checked.st_ino, checked.st_size, checked.st_mtime_ns]:
+                    continue
+                if bool(settings.get('watch_archive_processed',DEFAULT_WATCH_ARCHIVE_PROCESSED)):
+                    processed=folder/'Processed'; processed.mkdir(exist_ok=True)
+                    target=processed/path.name; n=2
+                    while target.exists(): target=processed/f'{path.stem} ({n}){path.suffix}'; n+=1
+                    if PORTABLE:
+                        PORTABLE.path(target, within='watch-nzb')
+                    path.rename(target)
+                else:
+                    path.unlink(missing_ok=True)
+                self.file_state.pop(key,None)
             except (PermissionError, OSError) as exc:
                 with self.lock: self.last_watch_message=f"Waiting for {path.name}: {exc}"; self.last_watch_ts=time.time()
                 continue
             except Exception as exc:
+                if imported:
+                    with self.lock: self.last_watch_message=f"Could not archive {path.name}: {exc}"; self.last_watch_ts=time.time()
+                    continue
                 failed=folder/'Failed'; failed.mkdir(exist_ok=True)
                 try:
                     target=failed/path.name
                     if target.exists(): target=failed/f'{path.stem}-{int(time.time())}{path.suffix}'
-                    shutil.move(str(path),str(target)); target.with_suffix(target.suffix+'.error.txt').write_text(str(exc),encoding='utf-8')
+                    error_file=target.with_suffix(target.suffix+'.error.txt')
+                    if PORTABLE:
+                        PORTABLE.path(target, within='watch-nzb')
+                        PORTABLE.path(error_file, within='watch-nzb')
+                    shutil.move(str(path),str(target)); error_file.write_text(str(exc),encoding='utf-8')
                 except Exception: pass
                 with self.lock: self.watch_failed+=1; self.last_watch_message=f"Failed to import {path.name}: {exc}"; self.last_watch_ts=time.time()
                 DIAGNOSTICS.event('error','watch-folder',self.last_watch_message); self.file_state.pop(key,None)
         for key in list(self.file_state):
             if key not in live: self.file_state.pop(key,None)
+        removed = [key for key in self.watch_cleanup if key.startswith(folder_key+'|') and key not in live]
+        if removed:
+            for key in removed:
+                self.watch_cleanup.pop(key, None)
+            json_write_compact(self.watch_cleanup_file, self.watch_cleanup)
     def _notify_completion(self, name: str, folder: str, settings: dict[str, Any]):
-        if sys.platform != 'win32':
+        if PORTABLE or sys.platform != 'win32':
             return
         text = str(name or 'NZB package completed')[:180]
         if bool(settings.get('completion_notification', False)):
@@ -12253,7 +14459,7 @@ class AutomationManager:
                 try: os.startfile(str(folder))
                 except Exception: pass
     def _automation_notify_balloon(self, title: str, text: str) -> None:
-        if sys.platform != 'win32': return
+        if PORTABLE or sys.platform != 'win32': return
         title=str(title or 'NewzDeck Automation')[:80]; text=str(text or 'Automation event')[:220]
         if SERVICE_MODE:
             try: tray_helper_request('notify', title=title, text=text, timeout=3)
@@ -12319,12 +14525,15 @@ class AutomationManager:
 # The legacy engine remains in this source tree only as an explicit diagnostic fallback.
 def _download_settings_snapshot() -> dict[str, Any]:
     value = json_read(SETTINGS_FILE, {})
-    return value if isinstance(value, dict) else {}
+    value = value if isinstance(value, dict) else {}
+    return _portable_settings_view(value) if PORTABLE else value
 
 def _download_dir_snapshot() -> Path:
-    return DOWNLOAD_DIR
+    return PORTABLE.path(DOWNLOAD_DIR, within='downloads') if PORTABLE else DOWNLOAD_DIR
 
-if str(os.environ.get("NEWZDECK_DOWNLOAD_ENGINE", "sab") or "sab").strip().casefold() == "legacy":
+# The pinned Windows SAB binary registers and removes a shared per-user API URL
+# and key on every desktop run. The in-process engine stays inside the package.
+if PORTABLE or str(os.environ.get("NEWZDECK_DOWNLOAD_ENGINE", "sab") or "sab").strip().casefold() == "legacy":
     DOWNLOAD_MANAGER = DownloadManager()
 else:
     def _launch_private_sab_in_user_session(exe: Path, args: list[str], cwd: Path, log_path: Path) -> dict[str, Any]:
@@ -12369,7 +14578,7 @@ else:
 # Legacy post-processing tools are prewarmed only when the diagnostic legacy
 # downloader is explicitly selected. Download Engine v2 delegates repair/unpack
 # to SABnzbd and therefore avoids these extra startup downloads.
-if isinstance(DOWNLOAD_MANAGER, DownloadManager):
+if not PORTABLE and isinstance(DOWNLOAD_MANAGER, DownloadManager):
     threading.Thread(target=_prewarm_par2_tool, name="newzdeck-par2-prewarm", daemon=True).start()
     threading.Thread(target=_prewarm_unrar_tool, name="newzdeck-unrar-prewarm", daemon=True).start()
 
@@ -12412,7 +14621,8 @@ class _LazyMediaAutomation:
                 module = _load_app_source_module('newzdeck_automation_engine', module_path)
                 MediaAutomationEngine = module.MediaAutomationEngine
                 self._engine = MediaAutomationEngine(
-                    DATA_DIR, protect_secret, unprotect_secret, DOWNLOAD_MANAGER, get_providers, APP_VERSION
+                    DATA_DIR, protect_secret, unprotect_secret, DOWNLOAD_MANAGER, get_providers, APP_VERSION,
+                    portable_runtime=PORTABLE,
                 )
                 self._last_error = ''
                 return self._engine
@@ -12433,26 +14643,35 @@ AUTOMATION_MANAGER = AutomationManager()
 
 _PROCESS_MEMORY_LAST_ERROR = ""
 
+
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [("cb", ctypes.wintypes.DWORD), ("PageFaultCount", ctypes.wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+
+@functools.lru_cache(maxsize=1)
+def _process_memory_api():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
+    get_memory = psapi.GetProcessMemoryInfo
+    get_memory.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters), ctypes.wintypes.DWORD]
+    get_memory.restype = ctypes.wintypes.BOOL
+    return kernel32, get_memory
+
+
 def _process_memory_bytes() -> int:
     """Return this backend's working set without silently truncating Win64 HANDLEs."""
     global _PROCESS_MEMORY_LAST_ERROR
     _PROCESS_MEMORY_LAST_ERROR = ""
     try:
         if sys.platform == "win32":
-            class PMC(ctypes.Structure):
-                _fields_ = [("cb", ctypes.wintypes.DWORD), ("PageFaultCount", ctypes.wintypes.DWORD),
-                            ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                            ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            psapi = ctypes.WinDLL("psapi", use_last_error=True)
-            kernel32.GetCurrentProcess.argtypes = []
-            kernel32.GetCurrentProcess.restype = ctypes.wintypes.HANDLE
-            get_memory = psapi.GetProcessMemoryInfo
-            get_memory.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(PMC), ctypes.wintypes.DWORD]
-            get_memory.restype = ctypes.wintypes.BOOL
-            pmc = PMC(); pmc.cb = ctypes.sizeof(PMC)
+            kernel32, get_memory = _process_memory_api()
+            pmc = _ProcessMemoryCounters(); pmc.cb = ctypes.sizeof(pmc)
             handle = kernel32.GetCurrentProcess()
             if get_memory(handle, ctypes.byref(pmc), pmc.cb):
                 return int(pmc.WorkingSetSize)
@@ -12590,7 +14809,10 @@ def _diagnostics_snapshot_uncached() -> dict[str, Any]:
         disk_info = {'total':0,'used':0,'free':0,'path':str(DOWNLOAD_DIR)}
     with GROUP_SEARCH_MANAGER.lock:
         searches = [GROUP_SEARCH_MANAGER._public(j) for j in GROUP_SEARCH_MANAGER.jobs.values() if j.get('status') in {'queued','scanning','cancelling'}]
-    snap = DOWNLOAD_MANAGER.snapshot(scope="live")
+    if isinstance(DOWNLOAD_MANAGER, DownloadManager):
+        snap = DOWNLOAD_MANAGER.snapshot()
+    else:
+        snap = DOWNLOAD_MANAGER.snapshot(scope="live")
     if str((snap.get('engine') or {}).get('name') or '').casefold() == 'sabnzbd':
         pool_stats = snap.get('connections') or pool_stats
         # v3.6.49: SAB is the authoritative transfer engine, so provider health in
@@ -12921,6 +15143,36 @@ def _user_safe_error_message(exc: Exception, *, operation: str = "request") -> s
     return text or "The operation could not be completed."
 
 
+_PROVIDER_ERROR_TEXT = {
+    "connection": "Your news provider closed the connection. Try again in a moment.",
+    "timeout": "Your news provider did not answer in time. Try again in a moment.",
+    "connection_refused": "Your news provider refused the connection. Try again in a moment.",
+    "dns": "Your news provider's address could not be found. Check your internet connection.",
+    "tls": "A secure connection to your news provider could not be made.",
+    "connection_limit": "Your news provider says too many connections are open. Try again in a moment.",
+}
+_PROVIDER_ERROR_PATHS = ("/api/articles", "/api/groups", "/api/group-search/", "/api/preview/", "/api/thumbnail/")
+
+
+def _provider_error_reply(path: str, exc: Exception) -> tuple[int, dict[str, Any]] | None:
+    """Tell the page whether a provider problem is worth retrying.
+
+    Passing problems return 503. Everything else keeps 400 so a wrong password
+    or missing article is never retried. Other pages talk to local services and
+    keep their own wording.
+    """
+    if not path.startswith(_PROVIDER_ERROR_PATHS):
+        return None
+    if not isinstance(exc, (NntpError, ConnectionError, TimeoutError, ssl.SSLError, socket.gaierror)):
+        return None
+    code = classify_nntp_failure(exc)["code"]
+    if isinstance(exc, NntpConnectionLost):
+        code = "connection"
+    if code in _PROVIDER_ERROR_TEXT:
+        return 503, {"error": _PROVIDER_ERROR_TEXT[code], "code": code, "retryable": True}
+    return 400, {"error": _user_safe_error_message(exc), "code": code, "retryable": False}
+
+
 def _probe_local_newzdeck_backend(port: int, timeout: float = 0.35) -> dict[str, Any] | None:
     """Probe another localhost NewzDeck backend without trusting the shared port file."""
     try:
@@ -12995,12 +15247,27 @@ def _merge_overview_headers(*groups: list[dict[str, Any]]) -> list[dict[str, Any
                 merged[article] = row
     return [merged[key] for key in sorted(merged)]
 
-def _finish_progressive_smart_page(provider_id: str, provider: dict[str, Any], group: str, cache_key, info: dict[str, Any], low: int, high: int, page: int, page_count: int, limit: int, start_num: int, end_num: int, fetch_start: int, fetch_end: int, content_filter: str = "all", seed_articles: list[dict[str, Any]] | None = None, seed_start: int = 0, seed_end: int = 0) -> None:
+def _replace_progressive_browse_page(cache_key, job_field, job_token, cancel_check, *, payload=None, error=None):
+    with _BROWSE_SESSION_LOCK, ARTICLE_PAGE_CACHE_LOCK:
+        if cancel_check is not None:
+            cancel_check()
+        entry = ARTICLE_PAGE_CACHE.get(cache_key)
+        current = entry.get("payload") if entry else None
+        if not current or not current.get("smart_binary_pending") or current.get(job_field) != job_token:
+            return
+        if error is not None:
+            payload = {**current, "smart_binary_pending": False, "video_discovery_pending": False,
+                       "smart_binary_background_error": str(error)[:300]}
+        ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": payload}
+        _trim_article_page_cache_locked()
+
+
+def _finish_progressive_smart_page(provider_id: str, provider: dict[str, Any], group: str, cache_key, info: dict[str, Any], low: int, high: int, page: int, page_count: int, limit: int, start_num: int, end_num: int, fetch_start: int, fetch_end: int, content_filter: str = "all", seed_articles: list[dict[str, Any]] | None = None, seed_start: int = 0, seed_end: int = 0, *, direction="newest", job_token="", cancel_check=None, header_budget=0) -> None:
     """Finish the full logical page and deeper multipart reconstruction after first paint."""
     mode = _browse_mode(content_filter)
     try:
         started = time.perf_counter(); pool_started = time.perf_counter()
-        with BROWSE_HEADER_POOL.lease(provider, group) as client:
+        with BROWSE_HEADER_POOL.lease(provider, group, cancel_check, SLOT_WORK) as client:
             _browse_perf_add(_BROWSER_PERF_SERVER, mode, "background_pool_wait", (time.perf_counter() - pool_started) * 1000.0)
             group_started = time.perf_counter(); client.group(group)
             _browse_perf_add(_BROWSER_PERF_SERVER, mode, "background_group", (time.perf_counter() - group_started) * 1000.0)
@@ -13009,7 +15276,7 @@ def _finish_progressive_smart_page(provider_id: str, provider: dict[str, Any], g
             raw_articles = list(seed)
             overview_calls = 0; network_headers = 0
             missing_ranges: list[tuple[int, int]] = []
-            if seed and seed_start and seed_end:
+            if seed_start and seed_end:
                 if fetch_start < seed_start:
                     missing_ranges.append((fetch_start, min(fetch_end, seed_start - 1)))
                 if seed_end < fetch_end:
@@ -13027,6 +15294,8 @@ def _finish_progressive_smart_page(provider_id: str, provider: dict[str, Any], g
                 _browse_perf_counter(mode, "background_seed_headers_reused", len(seed))
                 _browse_perf_counter(mode, "background_duplicate_headers_avoided", len(seed))
             smart_extra = _smart_binary_expansion_headers(raw_articles) if raw_articles else 0
+            if header_budget:
+                smart_extra = min(smart_extra, max(0, header_budget - (fetch_end - fetch_start + 1)))
             expanded_start = max(low, fetch_start - smart_extra) if smart_extra > 0 else fetch_start
             if expanded_start < fetch_start:
                 fetched = client.overview_chunked(expanded_start, fetch_start - 1)
@@ -13045,32 +15314,29 @@ def _finish_progressive_smart_page(provider_id: str, provider: dict[str, Any], g
             if start_num <= anchor_num <= end_num:
                 articles.append(item)
         _browse_perf_add(_BROWSER_PERF_SERVER, mode, "background_processing", (time.perf_counter() - processing_started) * 1000.0)
-        scanned_page_end = min(page_count, max(page, ((high - max(low, fetch_start)) // limit) + 1)) if page_count else page
-        next_older_page = scanned_page_end + 1 if page_count and scanned_page_end < page_count else 0
         paging = {
             "page": page, "page_count": page_count, "page_size": limit, "start": start_num, "end": end_num,
-            "low": low, "high": high, "has_older": bool(next_older_page), "has_newer": bool(page_count and page > 1),
-            "scanned_page_end": scanned_page_end, "next_older_page": next_older_page, "smart_binary_scan": True,
+            "low": low, "high": high, **_browse_page_cursor(page, page_count, page, direction),
+            "smart_binary_scan": True,
         }
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         _browse_perf_add(_BROWSER_PERF_SERVER, mode, "background_total", elapsed_ms)
         _browse_perf_counter(mode, "background_completions", 1)
         payload = {"group": info, "articles": articles, "paging": paging, "elapsed_ms": round(elapsed_ms), "cache_source": "background reconstruction", "cache_age_seconds": 0, "smart_binary_headers": max(0, fetch_end - fetch_start + 1), "smart_binary_pending": False, "progressive_first_paint": False}
-        with ARTICLE_PAGE_CACHE_LOCK:
-            current = ARTICLE_PAGE_CACHE.get(cache_key)
-            # Do not overwrite a newer explicit refresh of this page.
-            if current and bool((current.get("payload") or {}).get("smart_binary_pending")):
-                ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": payload}
+        payload["header_positions"] = fetch_end - fetch_start + 1
+        payload["raw_header_count"] = len(raw_articles)
+        _replace_progressive_browse_page(cache_key, "smart_browse_job", job_token, cancel_check, payload=payload)
+    except BrowseSessionCancelled:
+        return
     except Exception as exc:
         _browse_perf_counter(mode, "background_failures", 1)
         if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).casefold():
             _browse_perf_counter(mode, "background_timeouts", 1)
         DIAGNOSTICS.event("warning", "browse", f"Progressive binary reconstruction failed: {exc}", provider_id=provider_id, group=group, page=page)
-        with ARTICLE_PAGE_CACHE_LOCK:
-            current = ARTICLE_PAGE_CACHE.get(cache_key)
-            if current and bool((current.get("payload") or {}).get("smart_binary_pending")):
-                failed = dict(current.get("payload") or {}); failed["smart_binary_pending"] = False; failed["smart_binary_background_error"] = str(exc)[:300]
-                ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": failed}
+        try:
+            _replace_progressive_browse_page(cache_key, "smart_browse_job", job_token, cancel_check, error=exc)
+        except BrowseSessionCancelled:
+            pass
 
 # v3.7.31: Videos-only bounded progressive discovery. A single page of NNTP
 # article numbers is not a page of playable videos. The initial page is served
@@ -13090,79 +15356,69 @@ def _video_discovery_complete_count(grouped: list[dict[str, Any]], end_num: int,
 def _finish_progressive_video_page(provider_id: str, provider: dict[str, Any], group: str, cache_key,
                                    info: dict[str, Any], low: int, high: int, page: int, page_count: int,
                                    limit: int, start_num: int, end_num: int,
-                                   seed_start: int, seed_end: int, seed_articles: list[dict[str, Any]], job_token: str) -> None:
-    """Scan at most a bounded number of live header positions, not BODYs.
-
-    Never manufacture a complete video from unresolved multipart fragments.
-    Cache replacement requires an unchanged pending entry; refreshes win races.
-    """
+                                   seed_start: int, seed_end: int, seed_articles: list[dict[str, Any]], job_token: str,
+                                   *, direction="newest", cancel_check=None, header_budget=0) -> None:
+    """Scan bounded header windows and return all anchors on the covered logical pages."""
     started = time.perf_counter()
     try:
         raw = list(seed_articles)
-        scan_low = max(low, int(seed_start))
+        scan_low, scan_high = seed_start, seed_end
         max_positions = max(limit, min(VIDEO_DISCOVERY_MAX_HEADER_POSITIONS, limit * VIDEO_DISCOVERY_MAX_PAGES))
-        budget_low = max(low, end_num - max_positions + 1)
+        scan_limit = min(max_positions, header_budget) if header_budget else max_positions
         calls = 0
-        with BROWSE_HEADER_POOL.lease(provider, group) as client:
+        with BROWSE_HEADER_POOL.lease(provider, group, cancel_check, SLOT_WORK) as client:
             client.group(group)
             while True:
                 _apply_cached_name_resolutions(provider_id, group, raw)
                 grouped = group_articles(raw)
-                count = _video_discovery_complete_count(grouped, end_num, scan_low)
-                if count >= VIDEO_DISCOVERY_TARGET or scan_low <= budget_low:
+                edge = scan_high if direction == "oldest" else scan_low
+                at_end = edge == (high if direction == "oldest" else low)
+                covered = edge - low + 1 if direction == "oldest" else high - edge + 1
+                scanned_end = page_count if at_end else max(page, covered // limit)
+                first = _browse_page_bounds(low, high, page, limit, direction)
+                last = _browse_page_bounds(low, high, scanned_end, limit, direction)
+                visible_low, visible_high = min(first[0], last[0]), max(first[1], last[1])
+                count = _video_discovery_complete_count(grouped, visible_high, visible_low)
+                if count >= VIDEO_DISCOVERY_TARGET or at_end:
                     break
-                # Scan only one more logical page at a time. When the target is
-                # reached, one additional small look-behind closes short boundary
-                # fragments without scanning an unbounded number of headers.
-                next_low = max(budget_low, scan_low - limit)
-                if next_low >= scan_low:
+                step = min(limit, scan_limit - (scan_high - scan_low + 1))
+                if step <= 0:
                     break
-                batch = client.overview_chunked(next_low, scan_low - 1)
-                calls += len(_overview_chunk_ranges(next_low, scan_low - 1))
+                if direction == "oldest":
+                    next_low, next_high = scan_high + 1, min(high, scan_high + step)
+                else:
+                    next_low, next_high = max(low, scan_low - step), scan_low - 1
+                batch = client.overview_chunked(next_low, next_high)
+                calls += len(_overview_chunk_ranges(next_low, next_high))
                 raw = _merge_overview_headers(raw, batch)
-                scan_low = next_low
-            # The last window's incomplete fragments stay incomplete. They are
-            # never advertised as downloadable until a future scan recovers them.
-        _apply_cached_name_resolutions(provider_id, group, raw)
-        grouped = group_articles(raw)
+                scan_low, scan_high = min(scan_low, next_low), max(scan_high, next_high)
         videos = [item for item in grouped if (item.get("media") or {}).get("kind") == "video"
-                  and scan_low <= int(item.get("article", 0) or 0) <= end_num]
-        # Keep arbitrary other media out of the videos-only result. Incomplete
-        # items remain in the backend payload for diagnostics but are filtered
-        # from the UI and cannot be downloaded through the normal selection.
-        scanned_end = page_count if scan_low <= low else min(page_count, max(page, (high - scan_low + 1) // limit))
-        next_page = scanned_end + 1 if scanned_end < page_count else 0
+                  and visible_low <= int(item.get("article", 0) or 0) <= visible_high]
+        positions = scan_high - scan_low + 1
         paging = {"page": page, "page_count": page_count, "page_size": limit,
                   "start": start_num, "end": end_num, "low": low, "high": high,
-                  "has_older": bool(next_page), "has_newer": page > 1,
-                  "scanned_page_end": scanned_end, "next_older_page": next_page,
+                  **_browse_page_cursor(page, page_count, scanned_end, direction),
                   "smart_binary_scan": False, "video_discovery_scan": True,
-                  "video_matches": sum(1 for item in videos if item.get("complete")),
-                  "video_header_positions": max(0, end_num - scan_low + 1)}
+                  "video_matches": count, "video_header_positions": positions}
         payload = {"group": info, "articles": videos, "paging": paging,
                    "elapsed_ms": round((time.perf_counter() - started) * 1000),
                    "cache_source": "video discovery", "cache_age_seconds": 0,
                    "smart_binary_headers": 0, "smart_binary_pending": False,
                    "video_discovery_pending": False, "progressive_first_paint": False,
-                   "overview_calls": calls, "raw_header_count": len(raw)}
-        with ARTICLE_PAGE_CACHE_LOCK:
-            current = ARTICLE_PAGE_CACHE.get(cache_key)
-            if current and (current.get("payload") or {}).get("video_discovery_pending") and (current.get("payload") or {}).get("video_discovery_job") == job_token:
-                ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": payload}
+                   "overview_calls": calls, "raw_header_count": len(raw), "header_positions": positions}
+        _replace_progressive_browse_page(cache_key, "video_discovery_job", job_token, cancel_check, payload=payload)
         _browse_perf_add(_BROWSER_PERF_SERVER, "videos", "background_total", (time.perf_counter() - started) * 1000)
         _browse_perf_counter("videos", "background_overview_calls", calls)
         _browse_perf_counter("videos", "background_completions", 1)
+    except BrowseSessionCancelled:
+        return
     except Exception as exc:
         _browse_perf_counter("videos", "background_failures", 1)
         DIAGNOSTICS.event("warning", "browse", f"Video discovery failed: {exc}", provider_id=provider_id, group=group, page=page)
-        with ARTICLE_PAGE_CACHE_LOCK:
-            current = ARTICLE_PAGE_CACHE.get(cache_key)
-            if current and (current.get("payload") or {}).get("video_discovery_pending") and (current.get("payload") or {}).get("video_discovery_job") == job_token:
-                failed = dict(current["payload"])
-                failed["smart_binary_pending"] = False
-                failed["video_discovery_pending"] = False
-                failed["smart_binary_background_error"] = str(exc)[:300]
-                ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": failed}
+        try:
+            _replace_progressive_browse_page(cache_key, "video_discovery_job", job_token, cancel_check, error=exc)
+        except BrowseSessionCancelled:
+            pass
 
 # v3.7.32: Manual NZB retrieval can legitimately outlast a browser HTTP
 # timeout. Accept the request quickly and keep the same operation queryable from
@@ -13352,6 +15608,19 @@ GRAB_OPERATIONS = ManualGrabOperations()
 class AppHandler(SimpleHTTPRequestHandler):
     server_version = f"NewzDeck/{APP_VERSION}"
     protocol_version = "HTTP/1.1"
+    # Longer than Chromium keeps an unused connection, so the browser closes first.
+    IDLE_SECONDS = 360.0
+
+    def handle_one_request(self):
+        self.connection.settimeout(self.IDLE_SECONDS)
+        super().handle_one_request()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        # Only waiting for the next request is limited. Uploads, long answers and
+        # paused videos may take as long as they need.
+        self.connection.settimeout(None)
+        return ok
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC_DIR), **kwargs)
@@ -13463,6 +15732,16 @@ class AppHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        if PORTABLE and parsed.path in {"/", "/index.html"}:
+            body = (STATIC_DIR / "index.html").read_bytes().replace(
+                b"<title>NewzDeck</title>", b"<title>NewzDeck Portable</title>", 1
+            ).replace(b'<html lang="en">', b'<html lang="en" data-portable="true">', 1)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if parsed.path == "/app-icon.ico":
             icon_path = APP_DIR / "NewzDeck.ico"
             if not icon_path.exists():
@@ -13482,6 +15761,10 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "desktop_heartbeat_seen": bool(heartbeat_seen),
                 "desktop_heartbeat_age_seconds": round(heartbeat_age, 3) if heartbeat_age is not None else None,
             }
+            if PORTABLE:
+                base_health.update(portable=True, package_id=PORTABLE.package_id)
+                if self._portable_generation_matches():
+                    base_health["runtime_generation"] = PORTABLE.generation
             # v3.5.33 startup probes intentionally avoid download-engine pings,
             # PATH/tool scans and other diagnostics. The launcher needs only the
             # identity/mode/heartbeat tuple; all normal UI health calls retain the
@@ -13493,51 +15776,74 @@ class AppHandler(SimpleHTTPRequestHandler):
             base_health.update({
                 "data_dir": str(DATA_DIR), "user_root": str(USER_ROOT), "download_dir": str(DOWNLOAD_DIR),
                 "backend_pid": os.getpid(), "provider_count": len(get_providers()),
-                "background_capable": sys.platform == "win32" and TRAY_HELPER_EXE.exists(),
+                "background_capable": not PORTABLE and sys.platform == "win32" and TRAY_HELPER_EXE.exists(),
                 "ffmpeg": bool(_ffmpeg_path()), "sevenzip": bool(_sevenzip_path()),
                 "unrar": bool(_unrar_path()), "unrar_managed": bool(_managed_unrar_path()),
-                "unrar_managed_version": UNRAR_MANAGED_VERSION, "unrar_auto_install": sys.platform == "win32",
+                "unrar_managed_version": UNRAR_MANAGED_VERSION, "unrar_auto_install": not PORTABLE and sys.platform == "win32",
                 "unrar_install_error": _unrar_install_error, "par2": bool(_par2_path()),
                 "par2_managed": bool(_managed_par2_path()), "par2_auto_install": sys.platform == "win32",
                 "par2_install_error": _par2_install_error,
-                "private_runtime": (APP_DIR / "runtime" / "python.exe").exists(),
+                "private_runtime": bool(PORTABLE) or (APP_DIR / "runtime" / "python.exe").exists(),
                 "installed": _is_installed_runtime(),
-                "download_engine": DOWNLOAD_MANAGER.engine_status() if hasattr(DOWNLOAD_MANAGER, "engine_status") else {"name":"NewzDeck Legacy","ready":True},
+                "media_cache_generation": _current_media_cache_generation(),
+                "download_engine": DOWNLOAD_MANAGER.engine_status() if hasattr(DOWNLOAD_MANAGER, "engine_status") else {"name":"NewzDeck In-Process" if PORTABLE else "NewzDeck Legacy","ready":True},
             })
             return self._json(200, base_health)
         if parsed.path == "/api/service/status":
+            if PORTABLE:
+                return self._json(200, {"available": False, "installed": False, "portable": True})
             return self._json(200, service_status_snapshot())
         if parsed.path == "/api/diagnostics/ping":
             # No download snapshots, disk scans, or SAB control requests here.
             return self._json(200, {"ok": True, "version": APP_VERSION,
                                     "uptime_seconds": int(time.monotonic() - BACKEND_PROCESS_STARTED_AT)})
+        if parsed.path == "/api/app/browser-options":
+            launcher = APP_DIR / "NewzDeck.exe"
+            options = []
+            if sys.platform == "win32" and launcher.is_file():
+                try:
+                    result = subprocess.run(
+                        [str(launcher), "--browser-options"], cwd=APP_DIR, stdin=subprocess.DEVNULL,
+                        capture_output=True, timeout=2.0, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    options = json.loads(result.stdout)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            return self._json(200, {"browsers": options})
         if parsed.path == "/api/downloads/pulse":
             # Active transfer status comes only from the background in-memory sample.
             # This route must stay responsive during bulk Image Set submissions.
             pulse = DOWNLOAD_MANAGER.presentation_pulse() if hasattr(DOWNLOAD_MANAGER, "presentation_pulse") else {"ok": True, "ready": False, "fresh": False, "jobs": []}
             return self._json(200, pulse)
-        if parsed.path == "/api/diagnostics":
-            return self._json(200, diagnostics_snapshot())
-        if parsed.path == "/api/diagnostics/report":
-            return self._json(200, {"report": diagnostics_report()})
+        if parsed.path in {"/api/diagnostics", "/api/diagnostics/report"}:
+            try:
+                payload = {"report": diagnostics_report()} if parsed.path.endswith("/report") else diagnostics_snapshot()
+            except Exception as exc:
+                DIAGNOSTICS.event("error", "diagnostics", "Could not collect diagnostics", path=parsed.path,
+                                  error=str(exc), trace=traceback.format_exc(limit=4))
+                return self._json(500, {"error": "Could not collect diagnostics. See diagnostics.log for details."})
+            return self._json(200, payload)
         if parsed.path == "/api/update/status":
             query = urllib.parse.parse_qs(parsed.query or "")
             check_online = str((query.get("online") or [""])[0]).lower() in {"1","true","yes"}
             force = str((query.get("force") or [""])[0]).lower() in {"1","true","yes"}
-            online = online_update_status(force=force) if check_online else {"online_feed": True}
+            online = online_update_status(force=force) if check_online and not PORTABLE else {"online_feed": not PORTABLE}
             return self._json(200, {
                 "version": APP_VERSION,
                 "runtime_version": APP_VERSION,
                 "installed_version": installed_version(),
                 "installed": _is_installed_runtime(),
-                "private_runtime": (APP_DIR / "runtime" / "python.exe").exists(),
+                "private_runtime": bool(PORTABLE) or (APP_DIR / "runtime" / "python.exe").exists(),
                 "app_dir": str(APP_DIR),
                 "data_dir": str(USER_ROOT),
                 "launcher_pid": int(os.environ.get("NEWZDECK_LAUNCHER_PID", os.environ.get("USENET_BROWSER_LAUNCHER_PID", "0")) or 0),
                 "service_mode": SERVICE_MODE,
+                "portable": bool(PORTABLE),
                 **online,
             })
         if parsed.path == "/api/runtime/authoritative":
+            if PORTABLE:
+                return self._json(200, {"ok": True, "portable": True, "runtime_version": APP_VERSION, "service_mode": False})
             return self._json(200, _authoritative_runtime_snapshot(int(getattr(self.server, "server_port", 0) or 0)))
         if parsed.path == "/api/providers":
             return self._json(200, {"providers": [public_provider(p) for p in get_providers()]})
@@ -13605,6 +15911,8 @@ class AppHandler(SimpleHTTPRequestHandler):
             return self._json(200, {"items": get_saved_searches()})
         if parsed.path == "/api/cache/stats":
             return self._json(200, thumbnail_cache_stats())
+        if parsed.path == "/api/header-index/status":
+            return self.header_index_status_api(urllib.parse.parse_qs(parsed.query or ""))
         if parsed.path == "/api/config/backup":
             return self.config_backup_api()
         if parsed.path == "/api/settings":
@@ -13628,10 +15936,17 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "recent_groups": [],
                 "group_states": {},
                 "blocked_posters": [],
+                "browse_edits": [],
+                "spam_filter_level": 0,
                 "group_seen_high": {},
                 "group_read_states": {},
                 "browser_tabs": [],
                 "active_browser_tab": "",
+                "desktop_browser": "auto",
+                "desktop_private_browsing": True,
+                "easynews_web_enabled": False,
+                "groups_pane_width": None,
+                "last_browse_provider": "",
                 "disk_reserve_gb": 1.0,
                 "post_processing": DEFAULT_POST_PROCESSING,
                 "auto_repair": DEFAULT_AUTO_REPAIR,
@@ -13659,11 +15974,19 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "bandwidth_schedule_limit_mb_s": DEFAULT_BANDWIDTH_SCHEDULE_LIMIT_MB_S,
                 "completion_notification": DEFAULT_COMPLETION_NOTIFICATION,
                 "completion_open_folder": DEFAULT_COMPLETION_OPEN_FOLDER,
+                "header_index_enabled": False,
+                "header_index_limit_mb": 256,
             }
-            settings = json_read(SETTINGS_FILE, defaults)
-            if not isinstance(settings, dict):
-                settings = {}
-            return self._json(200, {**defaults, **settings})
+            with _SETTINGS_SAVE_WRITE_LOCK:
+                try:
+                    settings = _read_settings_for_update()
+                except SettingsConflict as exc:
+                    return self._json(409, {"error": str(exc)})
+                revision = _settings_revision_token()
+                tab_revision = _browser_tabs_revision_token()
+            if PORTABLE:
+                settings = _portable_settings_view(settings)
+            return self._json(200, {**defaults, **settings, "settings_revision": revision, "browser_tabs_revision": tab_revision})
         if parsed.path.startswith("/media/"):
             token = parsed.path.split("/", 2)[2]
             return self.serve_media(token)
@@ -13684,6 +16007,11 @@ class AppHandler(SimpleHTTPRequestHandler):
             try: MEDIA_AUTOMATION.note_discover_request(str(route or 'unknown'),(time.perf_counter()-started)*1000.0,ok=ok)
             except Exception: pass
 
+    def _portable_generation_matches(self) -> bool:
+        return bool(PORTABLE and secrets.compare_digest(
+            self.headers.get("X-NewzDeck-Generation", "").encode("utf-8"), PORTABLE.generation.encode("ascii")
+        ))
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         try:
@@ -13693,6 +16021,15 @@ class AppHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
                 return self._json(403, {"error": "Cross-origin requests are not allowed."})
+            if PORTABLE:
+                if parsed.path == "/api/portable/shutdown":
+                    if not self._portable_generation_matches() or self.headers.get("X-NewzDeck-Package") != PORTABLE.package_id:
+                        return self._json(403, {"error": "This request does not own the portable runtime."})
+                    self._json(200, {"ok": True})
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    return
+                if parsed.path.startswith(("/api/service/", "/api/update/")) or parsed.path == "/api/app/taskbar-identify":
+                    return self._json(403, {"error": "This Windows integration is unavailable in NewzDeck Portable."})
             if parsed.path == "/api/update/online-install":
                 return self.online_update_install_api()
             if parsed.path == "/api/update/install":
@@ -13702,11 +16039,49 @@ class AppHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/nzb/inspect":
                 return self.nzb_inspect_upload_api()
             data = self._body_json(25_000_000 if parsed.path == "/api/config/restore" else 2_000_000)
+            if parsed.path == "/api/nzb/image-gallery":
+                tokens = data.get("tokens")
+                if not isinstance(tokens, list) or not tokens or not all(isinstance(token, str) for token in tokens):
+                    raise ValueError("Choose one or more photo NZBs")
+                manifests = (_nzb_inspect_get(token)["parsed"] for token in dict.fromkeys(tokens))
+                search = GROUP_SEARCH_MANAGER.import_indexed_images(str(data.get("provider_id", "")),
+                                                                   str(data.get("group", "")), manifests)
+                return self._json(200, {"search": search})
             if parsed.path == "/api/nzb/import-selection":
                 return self.nzb_import_selection_api(data)
+            if parsed.path == '/api/articles/archive-recovery/review':
+                return self.archive_recovery_review_api(data)
+            if parsed.path == '/api/articles/archive-recovery/queue':
+                return self.archive_recovery_queue_api(data)
             if parsed.path == "/api/app/heartbeat":
                 desktop_heartbeat()
                 return self._json(200, {"ok": True})
+            if parsed.path == '/api/app/browser-window/start':
+                return self._json(200, {'token': _start_desktop_window_handoff(self.server.server_port)})
+            if parsed.path == '/api/app/open-easynews':
+                if not json_read(SETTINGS_FILE, {}).get('easynews_web_enabled'):
+                    raise ValueError('Enable Easynews web search in Settings first.')
+                launcher = APP_DIR / 'NewzDeck.exe'
+                if sys.platform != 'win32' or not launcher.is_file():
+                    return self._json(200, {'native': False})
+                if SERVICE_MODE:
+                    try:
+                        _ensure_tray_running()
+                        tray_helper_request('open_easynews', timeout=8.0)
+                        return self._json(200, {'native': True})
+                    except Exception:
+                        return self._json(200, {'native': False})
+                try:
+                    subprocess.Popen([str(launcher), '--open-easynews'], cwd=APP_DIR, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     creationflags=subprocess.CREATE_NO_WINDOW, close_fds=True)
+                except OSError:
+                    return self._json(200, {'native': False})
+                return self._json(200, {'native': True})
+            if parsed.path.startswith('/api/app/browser-window/'):
+                action = parsed.path.rsplit('/', 1)[-1]
+                if action in {'claim', 'ready', 'failed', 'status'}:
+                    return self._json(200, _desktop_window_status(str(data.get('token') or ''), action))
             if parsed.path == "/api/app/taskbar-identify":
                 return self._json(200, {"ok": True, "launched": _launch_taskbar_identity()})
             if parsed.path == "/api/service/install":
@@ -13732,18 +16107,26 @@ class AppHandler(SimpleHTTPRequestHandler):
                 return self.delete_provider_api(data)
             if parsed.path == "/api/providers/test":
                 return self.test_provider_api(data)
+            if parsed.path == "/api/providers/reconnect":
+                return self.reconnect_provider_api(data)
             if parsed.path == "/api/groups":
                 return self.groups_api(data)
             if parsed.path == "/api/groups/status":
                 return self.groups_status_api(data)
             if parsed.path == "/api/browse/session":
-                return self._json(200, register_browse_session(str(data.get("provider_id", "")), str(data.get("group", "")), str(data.get("browse_session", ""))))
+                return self._json(200, register_browse_session(str(data.get("provider_id", "")), str(data.get("group", "")), str(data.get("browse_session", "")), stop=data.get("stop") is True))
             if parsed.path == "/api/browse/performance":
                 return self._json(200, note_browser_performance_samples(data.get("samples")))
             if parsed.path == "/api/articles":
                 return self.articles_api(data)
             if parsed.path == "/api/articles/resolve-names":
                 return self.article_name_resolution_api(data)
+            if parsed.path == "/api/articles/archive-contents":
+                return self.archive_contents_api(data)
+            if parsed.path == "/api/articles/archive-availability":
+                return self.archive_availability_api(data)
+            if parsed.path == '/api/articles/archive-nearby':
+                return self.archive_nearby_api(data)
             if parsed.path == "/api/articles/inspect-unknown":
                 return self.inspect_unknown_article_api(data)
             if parsed.path == "/api/articles/save-fragment":
@@ -13756,6 +16139,14 @@ class AppHandler(SimpleHTTPRequestHandler):
                 return self.group_search_results_api(data)
             if parsed.path == "/api/group-search/cancel":
                 return self.group_search_cancel_api(data)
+            if parsed.path == "/api/header-index/group":
+                return self.header_index_group_api(data)
+            if parsed.path == "/api/header-index/search":
+                return self.header_index_search_api(data)
+            if parsed.path == "/api/header-index/clear":
+                return self.header_index_clear_api(data)
+            if parsed.path == "/api/header-index/rebuild":
+                return self.header_index_rebuild_api(data)
             if parsed.path == "/api/saved-searches/save":
                 return self._json(200, saved_search_save(data))
             if parsed.path == "/api/saved-searches/delete":
@@ -13900,11 +16291,18 @@ class AppHandler(SimpleHTTPRequestHandler):
             if parsed.path == "/api/settings/save":
                 return self.settings_api(data)
             return self._json(404, {"error": "Not found"})
+        except SettingsConflict as exc:
+            return self._json(409, {"error": str(exc), "code": "settings-conflict"})
+        except BrowseSessionCancelled as exc:
+            return self._json(422, preview_error_info(exc))
         except (ValueError, NntpError, socket.error, ssl.SSLError, OSError) as exc:
             try:
                 DIAGNOSTICS.event("warning", "http", "Request failed", path=parsed.path, error=str(exc))
             except Exception:
                 pass
+            reply = _provider_error_reply(parsed.path, exc)
+            if reply is not None:
+                return self._json(*reply)
             return self._json(400, {"error": _user_safe_error_message(exc)})
         except Exception as exc:
             safe_print("Unexpected error:", repr(exc))
@@ -13968,11 +16366,28 @@ class AppHandler(SimpleHTTPRequestHandler):
             "use_recovery": bool(data.get("use_recovery", existing.get("use_recovery", True) if existing else True)),
         }
         connection_changed = not existing or _provider_group_cache_signature(existing) != _provider_group_cache_signature(record)
+        verify_credentials = bool(data.get("verify_credentials"))
+        if verify_credentials:
+            plain_password = str(password) if (password is not None and str(password) != "") else unprotect_secret(password_protected)
+            started = time.perf_counter()
+            try:
+                with NntpClient(record["host"], record["port"], bool(record.get("ssl", True)),
+                                record.get("username", ""), plain_password, timeout=6, probe_capabilities=False):
+                    pass
+                DIAGNOSTICS.provider_result(record["host"], record["port"], ok=True, latency_ms=(time.perf_counter() - started) * 1000)
+            except (NntpError, OSError) as exc:
+                DIAGNOSTICS.provider_result(record["host"], record["port"], ok=False, error=str(exc))
+                info = classify_nntp_failure(exc)
+                return self._json(422, {"error": info["label"], "code": info["code"]})
         if existing:
             providers[providers.index(existing)] = record
         else:
             providers.append(record)
         save_providers(providers)
+        if connection_changed or (password is not None and str(password) != ""):
+            target_ids, account_key = _same_account_provider_ids(provider_id)
+            BROWSE_HEADER_POOL.retire_provider(provider_id, account_key=account_key, provider_ids=target_ids)
+            _retire_interactive_previews(provider_id, target_ids=target_ids)
         try:
             DOWNLOAD_MANAGER.request_sync()
         except Exception:
@@ -13985,7 +16400,9 @@ class AppHandler(SimpleHTTPRequestHandler):
 
     def delete_provider_api(self, data: dict[str, Any]):
         provider_id = str(data.get("id", ""))
-        providers = [p for p in get_providers() if p.get("id") != provider_id]
+        all_providers = get_providers()
+        removed_provider = next((p for p in all_providers if p.get("id") == provider_id), None)
+        providers = [p for p in all_providers if p.get("id") != provider_id]
         save_providers(providers)
         try:
             DOWNLOAD_MANAGER.request_sync()
@@ -13994,7 +16411,89 @@ class AppHandler(SimpleHTTPRequestHandler):
         with GROUP_CACHE_LOCK:
             GROUP_CACHE.pop(provider_id, None)
         _drop_persistent_group_cache(provider_id)
+        if removed_provider:
+            acct = _provider_account_key(removed_provider)
+            if acct and not any(_provider_account_key(p) == acct for p in providers):
+                try:
+                    HEADER_INDEX_WRITER.settled().clear(account_key=acct)
+                except Exception:
+                    pass
         return self._json(200, {"ok": True})
+
+    def _header_index_settings_values(self) -> tuple[bool, int]:
+        s = current_settings()
+        enabled = bool(s.get("header_index_enabled", False))
+        try:
+            limit_mb = max(32, min(4096, int(s.get("header_index_limit_mb", 256) or 256)))
+        except (TypeError, ValueError):
+            limit_mb = 256
+        return enabled, limit_mb
+
+    def header_index_status_api(self, query: dict[str, list[str]]):
+        provider_id = str((query.get("provider_id") or [""])[0] or "").strip()
+        group = str((query.get("group") or [""])[0] or "").strip()
+        acct = ""
+        if provider_id:
+            try:
+                acct = _provider_account_key(provider_by_id(provider_id))
+            except Exception:
+                acct = ""
+        enabled, limit_mb = self._header_index_settings_values()
+        snapshot = HEADER_INDEX_WRITER.settled().status(acct or None, group or None)
+        return self._json(200, {**snapshot, "enabled": enabled, "limit_mb": limit_mb})
+
+    def header_index_group_api(self, data: dict[str, Any]):
+        provider_id = str(data.get("provider_id") or "").strip()
+        group = str(data.get("group") or "").strip()
+        if not provider_id or not group:
+            raise ValueError("Provider and newsgroup are required")
+        acct = _provider_account_key(provider_by_id(provider_id))
+        group_state = HEADER_INDEX_WRITER.settled().set_group_enabled(acct, group, bool(data.get("enabled", False)))
+        enabled, limit_mb = self._header_index_settings_values()
+        return self._json(200, {"ok": True, "group": group_state, "enabled": enabled, "limit_mb": limit_mb})
+
+    def header_index_search_api(self, data: dict[str, Any]):
+        provider_id = str(data.get("provider_id") or "").strip()
+        if not provider_id:
+            raise ValueError("Provider is required")
+        acct = _provider_account_key(provider_by_id(provider_id))
+        group = str(data.get("group") or "").strip() or None
+        res = HEADER_INDEX_WRITER.settled().search(
+            acct,
+            query=str(data.get("query") or ""),
+            group=group,
+            kind=str(data.get("kind") or "all"),
+            poster=str(data.get("poster") or ""),
+            min_bytes=max(0, int(data.get("min_bytes", 0) or 0)),
+            max_bytes=max(0, int(data.get("max_bytes", 0) or 0)),
+            age_days=max(0, int(data.get("age_days", 0) or 0)),
+            limit=max(25, min(1000, int(data.get("limit", 300) or 300))),
+            page=max(1, int(data.get("page", 1) or 1)),
+        )
+        scored = annotate_spam_scores(res.get("articles") or [])
+        by_group: dict[str, list[dict[str, Any]]] = {}
+        for item in scored:
+            gname = str(item.get("group") or group or "")
+            by_group.setdefault(gname, []).append(item)
+        annotated: list[dict[str, Any]] = []
+        for gname, items in by_group.items():
+            annotated.extend(annotate_cached_thumbnail_urls(provider_id, gname, items) if gname else items)
+        res["articles"] = annotated
+        return self._json(200, res)
+
+    def header_index_clear_api(self, data: dict[str, Any]):
+        provider_id = str(data.get("provider_id") or "").strip()
+        group = str(data.get("group") or "").strip() or None
+        acct = ""
+        if provider_id:
+            try:
+                acct = _provider_account_key(provider_by_id(provider_id))
+            except Exception:
+                acct = ""
+        return self._json(200, HEADER_INDEX_WRITER.settled().clear(acct or None, group))
+
+    def header_index_rebuild_api(self, data: dict[str, Any]):
+        return self._json(200, HEADER_INDEX_WRITER.settled().rebuild())
 
     def _provider_from_payload(self, data: dict[str, Any]) -> dict[str, Any]:
         if data.get("provider_id"):
@@ -14007,7 +16506,7 @@ class AppHandler(SimpleHTTPRequestHandler):
             "port": int(data.get("port", 563)),
             "ssl": bool(data.get("ssl", True)),
             "username": str(data.get("username", "")),
-            "password_protected": protect_secret(str(data.get("password", ""))),
+            "password_protected": "",
         }
 
     def test_provider_api(self, data: dict[str, Any]):
@@ -14018,6 +16517,58 @@ class AppHandler(SimpleHTTPRequestHandler):
             latency = round((time.perf_counter() - started) * 1000)
             caps = client.capabilities[:30]
         return self._json(200, {"ok": True, "latency_ms": latency, "capabilities": caps})
+
+    def reconnect_provider_api(self, data: dict[str, Any]):
+        provider_id = str(data.get('provider_id') or '').strip()
+        if not provider_id:
+            raise ValueError('Choose a provider to reconnect')
+        purpose = str(data.get('purpose') or 'browsing').strip().lower()
+        if purpose not in {'browsing', 'previews', 'all'}:
+            purpose = 'browsing'
+        provider = provider_by_id(provider_id)
+        if not (provider_enabled_for(provider, 'browsing') or provider_enabled_for(provider, 'previews')):
+            raise ValueError('This provider is not enabled for Browse or previews')
+        with _provider_reconnect_lock:
+            already_running = provider_id in _providers_reconnecting
+            if not already_running:
+                _providers_reconnecting.add(provider_id)
+        if already_running:
+            return self._json(409, {'error': 'This provider is already reconnecting.', 'code': 'reconnecting'})
+        try:
+            target_ids, account_key = _same_account_provider_ids(provider_id)
+            BROWSE_HEADER_POOL.retire_provider(provider_id, account_key=account_key, provider_ids=target_ids)
+            _retire_interactive_previews(provider_id, target_ids=target_ids)
+            password = unprotect_secret(provider.get('password_protected', ''))
+            started = time.perf_counter()
+            # The probe verifies the saved credentials without changing either download engine.
+            with NntpClient(provider['host'], provider['port'], bool(provider.get('ssl', True)),
+                            provider.get('username', ''), password, timeout=6, probe_capabilities=False) as client:
+                group = str(data.get('group') or '').strip()
+                if group:
+                    if not re.fullmatch(r'[a-zA-Z0-9.+_-]{1,255}', group):
+                        raise ValueError('Invalid newsgroup name')
+                    client.group(group)
+            latency_ms = round((time.perf_counter() - started) * 1000)
+            DIAGNOSTICS.provider_result(provider.get('host', ''), int(provider.get('port', 563) or 563),
+                                        ok=True, latency_ms=latency_ms, reconnect=True)
+            effective_preview = _effective_preview_provider(provider_id) if purpose != 'previews' else provider
+            preview_info = ({'id': str(effective_preview.get('id') or ''),
+                             'name': str(effective_preview.get('name') or effective_preview.get('host') or 'Provider')}
+                            if effective_preview else None)
+            return self._json(200, {
+                'ok': True, 'provider_id': provider_id,
+                'provider_name': str(provider.get('name') or provider.get('host') or 'Provider'),
+                'purpose': purpose, 'latency_ms': latency_ms, 'checked_at': time.time(),
+                'effective_preview_provider': preview_info,
+            })
+        except (NntpError, OSError) as exc:
+            DIAGNOSTICS.provider_result(provider.get('host', ''), int(provider.get('port', 563) or 563),
+                                        ok=False, reconnect=True, error=str(exc))
+            info = classify_nntp_failure(exc)
+            return self._json(422, {'error': info['label'], 'code': info['code'], 'provider_id': provider_id})
+        finally:
+            with _provider_reconnect_lock:
+                _providers_reconnecting.discard(provider_id)
 
     def groups_api(self, data: dict[str, Any]):
         provider_id = str(data.get("provider_id", ""))
@@ -14043,7 +16594,7 @@ class AppHandler(SimpleHTTPRequestHandler):
 
         cache_hit = bool(cached) and not refresh
         if not cache_hit:
-            with NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""), password) as client:
+            with browse_client(provider) as client:
                 groups = client.list_active(None)
             cached = {"groups": groups, "loaded_at": time.time(), "source": "network"}
             cache_source = "network"
@@ -14083,24 +16634,49 @@ class AppHandler(SimpleHTTPRequestHandler):
         seen = set()
         for value in raw_names:
             name = str(value or "").strip()[:300]
-            if name and name not in seen:
+            # Names share one request, so a space or line break would misalign the replies.
+            if name and name not in seen and not re.search(r"[\s\x00-\x1f]", name):
                 seen.add(name); names.append(name)
             if len(names) >= 50:
                 break
         if not names:
             return self._json(200, {"groups": [], "elapsed_ms": 0})
-        password = unprotect_secret(provider.get("password_protected", ""))
-        started = time.perf_counter(); groups = []
-        with NntpClient(provider["host"], provider["port"], bool(provider.get("ssl", True)), provider.get("username", ""), password) as client:
-            for name in names:
-                try:
-                    info = client.group(name)
-                    groups.append({"name": name, "articles": int(info.get("count", 0) or 0), "low": int(info.get("low", 0) or 0), "high": int(info.get("high", 0) or 0)})
-                except Exception as exc:
-                    DIAGNOSTICS.event("warning", "browse", f"Background group status failed: {exc}", provider_id=provider_id, group=name)
+        started = time.perf_counter(); found: dict[str, dict[str, Any]] = {}; missing: set[str] = set()
+        for attempt in range(2):
+            remaining = [name for name in names if name not in found and name not in missing]
+            try:
+                with BROWSE_HEADER_POOL.lease(provider, "") as client:
+                    for name, info in client.groups(remaining):
+                        if info is None:
+                            missing.add(name)
+                        else:
+                            found[name] = {"name": name, "articles": int(info.get("count", 0) or 0), "low": int(info.get("low", 0) or 0), "high": int(info.get("high", 0) or 0)}
+                break
+            except (NntpConnectionLost, OSError) as exc:
+                # The warm connection may have died while idle. One fresh try is enough.
+                if attempt:
+                    if not found:
+                        raise
+                    DIAGNOSTICS.event("warning", "browse", f"Background group status stopped early: {exc}", provider_id=provider_id)
+        groups = [found[name] for name in names if name in found]
         return self._json(200, {"groups": groups, "elapsed_ms": round((time.perf_counter() - started) * 1000)})
 
     def articles_api(self, data: dict[str, Any]):
+        cancel_check = BrowseCancellation(str(data.get("provider_id", "")), str(data.get("group", "")).strip(),
+                                          str(data.get("browse_session") or "").strip())
+        connection = getattr(self, "connection", None)
+        try:
+            with cancel_check.watch_disconnect(connection) if connection else nullcontext():
+                return self._serve_browse_articles(data, cancel_check)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except BrowseSessionCancelled:
+            if not cancel_check.disconnected:
+                raise
+            self.close_connection = True
+
+    def _serve_browse_articles(self, data: dict[str, Any], cancel_check: BrowseCancellation):
+        cancel_check()
         provider_id = str(data.get("provider_id", ""))
         provider = provider_by_id(provider_id)
         group = str(data.get("group", "")).strip()
@@ -14111,23 +16687,36 @@ class AppHandler(SimpleHTTPRequestHandler):
         media_only = bool(data.get("media_only", False))
         smart_binaries = bool(data.get("smart_binaries", False))
         progressive = bool(data.get("progressive", False))
+        direction = "oldest" if data.get("direction") == "oldest" else "newest"
+        header_budget = max(0, min(10000, int(data.get("header_budget") or 0)))
+        if header_budget and header_budget < limit:
+            raise ValueError("The automatic browse header budget is exhausted")
+        anchor = int(data.get("anchor") or 0)
         refresh = bool(data.get("refresh", False))
         mode = _browse_mode(data.get("content_filter"))
         video_discovery = mode == "videos" and bool(data.get("video_discovery", False))
         if video_discovery:
             smart_binaries = False
-        cache_key = (provider_id, group, limit, requested_page, smart_binaries, video_discovery)
+        cache_key = (provider_id, group, limit, requested_page, smart_binaries, video_discovery, direction, anchor, header_budget)
+        owned_key = (*cache_key, cancel_check.token) if cancel_check.token else cache_key
         started = time.perf_counter()
 
         if not refresh:
             with ARTICLE_PAGE_CACHE_LOCK:
-                cached = ARTICLE_PAGE_CACHE.get(cache_key)
+                owned = ARTICLE_PAGE_CACHE.get(owned_key) if progressive else None
+                cached = owned or ARTICLE_PAGE_CACHE.get(cache_key)
             if cached and time.time() - float(cached.get("cached_at", 0) or 0) <= ARTICLE_PAGE_CACHE_TTL_SECONDS:
                 payload = dict(cached.get("payload") or {})
-                if not progressive and bool(payload.get("smart_binary_pending")):
-                    cached = None
-                else:
-                    grouped = annotate_cached_thumbnail_urls(provider_id, group, list(payload.get("articles") or []))
+                if not payload.get("smart_binary_pending") or (progressive and (owned or not cancel_check.token)):
+                    if payload.get("smart_binary_pending") and bool(data.get("pending_status")):
+                        cancel_check()
+                        return self._json(200, {"smart_binary_pending": True})
+                    # Other requests read the same posts, so names go onto copies.
+                    grouped = [dict(item) for item in payload.get("articles") or []]
+                    _apply_cached_name_resolutions(provider_id, group, grouped)
+                    named = grouped
+                    grouped = annotate_spam_scores(grouped)
+                    grouped = annotate_cached_thumbnail_urls(provider_id, group, grouped)
                     if media_only:
                         grouped = [a for a in grouped if a.get("media")]
                     payload["articles"] = grouped
@@ -14137,31 +16726,40 @@ class AppHandler(SimpleHTTPRequestHandler):
                     payload["cache_age_seconds"] = max(0, int(time.time() - float(cached.get("cached_at", 0) or 0)))
                     _browse_perf_add(_BROWSER_PERF_SERVER, mode, "article_total", elapsed_ms)
                     _browse_perf_counter(mode, "article_cache_hits", 1)
+                    cancel_check()
+                    self._index_browse_page(provider, group, payload, named)
                     return self._json(200, payload)
 
         fetch_start = fetch_end = smart_extra = 0
         background_smart = None
         background_video = None
         video_job = ""
+        raw_articles = None
         overview_calls = 0; raw_header_count = 0; first_paint_deferred = False
         pool_started = time.perf_counter()
         try:
-            with BROWSE_HEADER_POOL.lease(provider, group) as client:
+            with BROWSE_HEADER_POOL.lease(provider, group, cancel_check) as client:
                 _browse_perf_add(_BROWSER_PERF_SERVER, mode, "header_pool_wait", (time.perf_counter() - pool_started) * 1000.0)
                 group_started = time.perf_counter(); info = client.group(group)
                 _browse_perf_add(_BROWSER_PERF_SERVER, mode, "group_select", (time.perf_counter() - group_started) * 1000.0)
                 high = int(info["high"]); low = int(info["low"]); group_count = int(info.get("count", 0) or 0)
+                if low <= anchor <= high:
+                    if direction == "oldest":
+                        low = anchor
+                    else:
+                        high = anchor
                 if group_count <= 0 or high < low or (high == 0 and low == 0):
                     page_count = 0; page = 1; start_num = end_num = 0; articles = []
                 else:
                     span = max(1, high - low + 1)
                     page_count = max(1, (span + limit - 1) // limit)
                     page = min(requested_page, page_count)
-                    end_num = high - ((page - 1) * limit)
-                    start_num = max(low, end_num - limit + 1)
+                    start_num, end_num = _browse_page_bounds(low, high, page, limit, direction)
                     overlap = min(200, max(25, limit // 10))
+                    if header_budget:
+                        overlap = min(overlap, max(0, (header_budget - (end_num - start_num + 1)) // 2))
                     full_fetch_start = max(low, start_num - overlap); full_fetch_end = min(high, end_num + overlap)
-                    first_start, first_end, first_paint_deferred = _first_paint_overview_range(full_fetch_start, full_fetch_end, start_num, end_num, limit, progressive, smart_binaries)
+                    first_start, first_end, first_paint_deferred = _first_paint_overview_range(full_fetch_start, full_fetch_end, start_num, end_num, limit, progressive, smart_binaries, direction)
                     fetch_start, fetch_end = first_start, first_end
                     overview_started = time.perf_counter()
                     if first_paint_deferred:
@@ -14174,6 +16772,8 @@ class AppHandler(SimpleHTTPRequestHandler):
                         overview_calls = len(_overview_chunk_ranges(fetch_start, fetch_end))
                         if smart_binaries and raw_articles:
                             smart_extra = _smart_binary_expansion_headers(raw_articles)
+                            if header_budget:
+                                smart_extra = min(smart_extra, max(0, header_budget - (fetch_end - fetch_start + 1)))
                             if smart_extra > 0:
                                 expanded_start = max(low, fetch_start - smart_extra)
                                 if expanded_start < fetch_start:
@@ -14185,57 +16785,113 @@ class AppHandler(SimpleHTTPRequestHandler):
                                         raw_articles.extend(older); fetch_start = expanded_start
                     _browse_perf_add(_BROWSER_PERF_SERVER, mode, "overview", (time.perf_counter() - overview_started) * 1000.0)
                     raw_header_count = len(raw_articles)
-                    if video_discovery and fetch_start > low:
+                    if video_discovery and (fetch_end < high if direction == "oldest" else fetch_start > low):
                         background_video = (fetch_start, fetch_end, list(raw_articles))
                         video_job = secrets.token_hex(12)
-                    processing_started = time.perf_counter()
-                    _apply_cached_name_resolutions(provider_id, group, raw_articles)
-                    grouped_all = group_articles(raw_articles)
-                    articles = []
-                    for item in grouped_all:
-                        nums = [int(seg.get("article", 0) or 0) for seg in (item.get("segments") or [])]
-                        anchor_num = max(nums) if nums else int(item.get("article", 0) or 0)
-                        if start_num <= anchor_num <= end_num:
-                            articles.append(item)
-                    _browse_perf_add(_BROWSER_PERF_SERVER, mode, "article_processing", (time.perf_counter() - processing_started) * 1000.0)
+            # The connection is free again before the slower work on this PC.
+            if raw_articles is not None:
+                processing_started = time.perf_counter()
+                _apply_cached_name_resolutions(provider_id, group, raw_articles)
+                articles = []
+                for item in group_articles(raw_articles):
+                    nums = [int(seg.get("article", 0) or 0) for seg in (item.get("segments") or [])]
+                    anchor_num = max(nums) if nums else int(item.get("article", 0) or 0)
+                    if start_num <= anchor_num <= end_num:
+                        articles.append(item)
+                _browse_perf_add(_BROWSER_PERF_SERVER, mode, "article_processing", (time.perf_counter() - processing_started) * 1000.0)
+        except BrowseSessionCancelled:
+            raise
         except Exception as exc:
             _browse_perf_counter(mode, "article_failures", 1)
             if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).casefold():
                 _browse_perf_counter(mode, "article_timeouts", 1)
+            acct = _provider_account_key(provider)
+            # Saved headers stand in for an unreachable provider, not for a program error.
+            if isinstance(exc, (NntpError, OSError)) and not bool(data.get("require_online")) and HEADER_INDEX_WRITER.settled().has_group_data(acct, group):
+                offline = HEADER_INDEX_WRITER.settled().browse_offline(
+                    acct, group, limit=limit, page=requested_page, direction=direction
+                )
+                if offline:
+                    visible_offline = annotate_cached_thumbnail_urls(
+                        provider_id, group, annotate_spam_scores(offline.get("articles") or [])
+                    )
+                    if media_only:
+                        visible_offline = [a for a in visible_offline if a.get("media")]
+                    cov = offline.get("index_coverage") or {}
+                    paging_off = dict(offline.get("paging") or {})
+                    paging_off["smart_binary_scan"] = False
+                    paging_off["video_discovery_scan"] = False
+                    cancel_check()
+                    return self._json(200, {
+                        "group": {
+                            "name": group,
+                            "low": int(cov.get("low_article", 0) or 0),
+                            "high": int(cov.get("high_article", 0) or 0),
+                            "count": int(cov.get("total_articles", len(visible_offline)) or 0),
+                        },
+                        "articles": visible_offline,
+                        "paging": paging_off,
+                        "elapsed_ms": round((time.perf_counter() - started) * 1000.0),
+                        "cache_source": "local header index (offline)",
+                        "offline_index": True,
+                        "offline_reason": str(exc)[:300],
+                        "index_coverage": cov,
+                        "smart_binary_pending": False,
+                        "video_discovery_pending": False,
+                    })
             raise
 
         _browse_perf_counter(mode, "overview_calls", overview_calls)
         _browse_perf_counter(mode, "headers_received", raw_header_count)
         if first_paint_deferred:
             _browse_perf_counter(mode, "progressive_first_paints", 1)
-        scanned_page_end = page
-        if page_count and smart_binaries and smart_extra > 0 and start_num and fetch_start and not first_paint_deferred:
-            scanned_page_end = min(page_count, max(page, ((high - max(low, fetch_start)) // limit) + 1))
-        next_older_page = scanned_page_end + 1 if page_count and scanned_page_end < page_count else 0
         paging = {
             "page": page, "page_count": page_count, "page_size": limit, "start": start_num, "end": end_num,
-            "low": low, "high": high, "has_older": bool(next_older_page),
-            "has_newer": bool(page_count and page > 1),
-            "scanned_page_end": scanned_page_end, "next_older_page": next_older_page,
+            "low": low, "high": high, **_browse_page_cursor(page, page_count, page, direction),
             "smart_binary_scan": bool(smart_binaries),
             "video_discovery_scan": bool(video_discovery),
         }
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         _browse_perf_add(_BROWSER_PERF_SERVER, mode, "article_total", elapsed_ms)
         base_payload = {"group": info, "articles": articles, "paging": paging, "elapsed_ms": round(elapsed_ms), "cache_source": "provider", "cache_age_seconds": 0, "smart_binary_headers": max(0, (fetch_end - fetch_start + 1) if smart_binaries and fetch_end and fetch_start else 0), "smart_binary_pending": bool(background_smart or background_video), "video_discovery_pending": bool(background_video), "video_discovery_job": video_job, "progressive_first_paint": bool(first_paint_deferred), "overview_calls": overview_calls, "raw_header_count": raw_header_count}
-        with ARTICLE_PAGE_CACHE_LOCK:
-            ARTICLE_PAGE_CACHE[cache_key] = {"cached_at": time.time(), "payload": base_payload}
+        base_payload["header_positions"] = fetch_end - fetch_start + 1 if fetch_start else 0
+        smart_job = secrets.token_hex(12) if background_smart else ""
+        base_payload["smart_browse_job"] = smart_job
+        with _BROWSE_SESSION_LOCK, ARTICLE_PAGE_CACHE_LOCK:
+            cancel_check()
+            target_key = owned_key if base_payload["smart_binary_pending"] else cache_key
+            if target_key != owned_key:
+                ARTICLE_PAGE_CACHE.pop(owned_key, None)
+            ARTICLE_PAGE_CACHE[target_key] = {"cached_at": time.time(), "payload": base_payload}
             _trim_article_page_cache_locked()
+        background_cancel = browse_session_cancel_check(provider_id, group, cancel_check.token)
+        worker_options = {"direction": direction, "cancel_check": background_cancel, "header_budget": header_budget}
         if background_video:
-            SMART_BROWSE_EXECUTOR.submit(_finish_progressive_video_page, provider_id, provider, group, cache_key, info, low, high, page, page_count, limit, start_num, end_num, background_video[0], background_video[1], background_video[2], video_job)
+            SMART_BROWSE_EXECUTOR.submit(_finish_progressive_video_page, provider_id, provider, group, target_key, info, low, high, page, page_count, limit, start_num, end_num, *background_video, video_job, **worker_options)
         if background_smart:
-            SMART_BROWSE_EXECUTOR.submit(_finish_progressive_smart_page, provider_id, provider, group, cache_key, info, low, high, page, page_count, limit, start_num, end_num, background_smart[0], background_smart[1], mode, list(raw_articles) if first_paint_deferred else None, fetch_start if first_paint_deferred else 0, fetch_end if first_paint_deferred else 0)
+            SMART_BROWSE_EXECUTOR.submit(_finish_progressive_smart_page, provider_id, provider, group, target_key, info, low, high, page, page_count, limit, start_num, end_num, *background_smart, mode, list(raw_articles) if first_paint_deferred else None, fetch_start if first_paint_deferred else 0, fetch_end if first_paint_deferred else 0, job_token=smart_job, **worker_options)
         payload = dict(base_payload)
-        visible_articles = annotate_cached_thumbnail_urls(provider_id, group, articles)
+        visible_articles = annotate_cached_thumbnail_urls(provider_id, group, annotate_spam_scores(articles))
+        cancel_check()
+        self._index_browse_page(provider, group, payload, articles)
         if media_only:
             visible_articles = [a for a in visible_articles if a.get("media")]
         payload["articles"] = visible_articles
+        cancel_check()
         return self._json(200, payload)
+
+    def _index_browse_page(self, provider, group, payload, articles):
+        paging = payload.get("paging") or {}
+        if payload.get("smart_binary_pending") or payload.get("smart_binary_background_error") or paging.get("video_discovery_scan"):
+            return
+        idx_enabled, idx_limit_mb = self._header_index_settings_values()
+        if idx_enabled:
+            HEADER_INDEX_WRITER.submit(
+                _provider_account_key(provider), group, articles,
+                range_start=paging.get("start", 0), range_end=paging.get("end", 0),
+                group_low=paging.get("low", 0), group_high=paging.get("high", 0),
+                limit_mb=idx_limit_mb,
+            )
 
     def article_name_resolution_api(self, data: dict[str, Any]):
         provider_id = str(data.get("provider_id", ""))
@@ -14245,28 +16901,281 @@ class AppHandler(SimpleHTTPRequestHandler):
             raise ValueError("Provider and newsgroup are required")
         if not isinstance(items, list):
             raise ValueError("Invalid name-resolution request")
-        result = resolve_article_names(provider_id, group, items, download_fallback=bool(data.get("download_fallback")))
-        if result.get("resolved"):
-            # Completed header pages are cheap to reload after the persistent name
-            # cache learns real filenames.  A progressive smart-binary page is
-            # different: its background reconstruction worker may replace that exact
-            # pending cache entry only when it still exists.  Deleting it here makes
-            # the UI poll start reconstruction over, and an aggressive resolver can
-            # starve package completion indefinitely.  Preserve pending entries; the
-            # reconstruction pass applies the persistent name cache before publishing
-            # its completed page.
-            with ARTICLE_PAGE_CACHE_LOCK:
-                stale = []
-                for key, cached in ARTICLE_PAGE_CACHE.items():
-                    if len(key) < 2 or key[0] != provider_id or key[1] != group:
-                        continue
-                    payload = (cached or {}).get("payload") or {}
-                    if bool(payload.get("smart_binary_pending")):
-                        continue
-                    stale.append(key)
-                for key in stale:
-                    ARTICLE_PAGE_CACHE.pop(key, None)
+        cancel_check = browse_session_cancel_check(provider_id, group, str(data.get("browse_session") or ""))
+        result = resolve_article_names(provider_id, group, items, download_fallback=bool(data.get("download_fallback")), cancel_check=cancel_check)
+        # Loaded pages pick up the new names when they are served again.
         return self._json(200, result)
+
+    def archive_contents_api(self, data: dict[str, Any]):
+        provider_id = str(data.get('provider_id') or '').strip()
+        group = str(data.get('group') or '').strip()
+        if not re.fullmatch(r'[a-zA-Z0-9.+_-]{1,255}', group):
+            raise ValueError('Invalid newsgroup name')
+        provider = provider_by_id(provider_id)
+        if not provider_enabled_for(provider, 'browsing'):
+            raise ValueError('The provider must be enabled for browsing')
+        target = normalize_nzb_message_id(data.get('message_id'))
+        article = data.get('article')
+        if not re.fullmatch(r'<[!-;=?-~]{1,250}>', target) or type(article) is not int or not 0 < article < 2**63:
+            return self._json(200, {'names': [], 'entries': [], 'coverage': 'unavailable', 'encrypted': False,
+                                    'reason': 'A bounded multipart header sample is unavailable.'})
+        check = browse_session_cancel_check(provider_id, group, str(data.get('browse_session') or ''))
+        if check is None:
+            raise ValueError('Open a newsgroup before inspecting the archive')
+        check()
+        background = data.get('background') is True
+        sidecar = data.get('sidecar') if isinstance(data.get('sidecar'), dict) else None
+        sidecar_article = sidecar.get('article') if sidecar else None
+        sidecar_target = normalize_nzb_message_id(sidecar.get('message_id')) if sidecar else ''
+        sidecar_filename = str(sidecar.get('filename') or '')[:512] if sidecar else ''
+        valid_sidecar = bool(
+            sidecar and type(sidecar_article) is int and 0 < sidecar_article < 2**63
+            and re.fullmatch(r'<[!-;=?-~]{1,250}>', sidecar_target)
+            and Path(sidecar_filename).suffix.casefold() in {'.par2', '.sfv', '.nfo', '.txt'}
+        )
+        cache_key = (provider_id, _provider_group_cache_signature(provider), group, article, target,
+                     (sidecar_article, sidecar_target, sidecar_filename) if valid_sidecar else None)
+        now = time.monotonic()
+        with _ARCHIVE_CONTENTS_LOCK:
+            cached = _ARCHIVE_CONTENTS_CACHE.get(cache_key)
+            if cached and now - cached['ts'] <= ARCHIVE_CONTENTS_CACHE_TTL_SECONDS:
+                _ARCHIVE_CONTENTS_CACHE.move_to_end(cache_key)
+                cached_payload = cached['payload']
+            else:
+                cached_payload = None
+        if cached_payload is not None:
+            check()
+            return self._json(200, {**cached_payload, 'cached': True})
+        if not _claim_archive_inspection(check, background=background):
+            return self._json(429, {'error': 'Another archive inspection is running. Try again shortly.'})
+        connection = getattr(self, 'connection', None)
+        try:
+            def sample_metadata(sidecar_first):
+                # A bounded BODY read can leave unread lines. Close this connection
+                # before sending any new OVER or BODY command.
+                check()
+                client = browse_client(provider, SLOT_WORK if background else SLOT_CLICK, timeout=5, probe_capabilities=False)
+                try:
+                    with check.track(client), _track_interactive_client(provider_id, client):
+                        client.connect(cancel_check=check)
+                        client.group(group)
+                        if sidecar_first:
+                            raw = client.sidecar_sample(sidecar_article, sidecar_target, sidecar_filename, check)
+                            return _inspect_sidecar_bytes(raw, sidecar_filename)
+                        return _inspect_archive_prefix(client.archive_header_sample(article, target, check))
+                finally:
+                    client.abort()
+                    client.close()
+
+            with (check.watch_disconnect(connection) if connection else nullcontext()):
+                sidecar_info = {}
+                if valid_sidecar:
+                    try:
+                        sidecar_info = sample_metadata(True)
+                    except (NntpError, OSError):
+                        check()
+                if sidecar_info.get('names'):
+                    info = sidecar_info
+                else:
+                    try:
+                        info = sample_metadata(False)
+                    except (NntpError, OSError):
+                        check()
+                        if not sidecar_info.get('title'):
+                            raise
+                        info = sidecar_info
+                    if sidecar_info.get('title'):
+                        info = {**info, 'title': sidecar_info['title'], 'title_source': sidecar_info['source']}
+            check()
+            names = list(info.get('names') or [])[:100]
+            entries = list(info.get('entries') or [])[:100]
+            payload = {
+                'names': names,
+                'entries': entries,
+                'source': str(info.get('source') or ''),
+                'title_source': info.get('title_source') or info.get('source') or '',
+                'title': info.get('title') or (_metadata_title_hint(names) if names else ''),
+                'coverage': str(info.get('coverage') or 'unavailable'),
+                'encrypted': bool(info.get('encrypted')),
+                'reason': str(info.get('reason') or ('' if names else 'No file list was found within the header sample.')),
+                'cached': False,
+            }
+            if names or payload['coverage'] in {'complete', 'partial', 'password_required'}:
+                with _ARCHIVE_CONTENTS_LOCK:
+                    _ARCHIVE_CONTENTS_CACHE[cache_key] = {'ts': time.monotonic(), 'payload': payload}
+                    _ARCHIVE_CONTENTS_CACHE.move_to_end(cache_key)
+                    while len(_ARCHIVE_CONTENTS_CACHE) > ARCHIVE_CONTENTS_CACHE_MAX:
+                        _ARCHIVE_CONTENTS_CACHE.popitem(last=False)
+            return self._json(200, payload)
+        finally:
+            _release_archive_inspection(background=background)
+
+    def archive_availability_api(self, data: dict[str, Any]):
+        provider_id = str(data.get('provider_id') or '').strip()
+        group = str(data.get('group') or '').strip()
+        supplied = data.get('message_ids')
+        if not isinstance(supplied, list) or not (1 <= len(supplied) <= 32):
+            raise ValueError('Check up to 32 message IDs at a time')
+        if not re.fullmatch(r'[a-zA-Z0-9.+_-]{1,255}', group):
+            raise ValueError('Invalid newsgroup name')
+        check = browse_session_cancel_check(provider_id, group, str(data.get('browse_session') or ''))
+        if check is None:
+            raise ValueError('Open a newsgroup before checking archive parts')
+        ids = list(dict.fromkeys(normalize_nzb_message_id(value) for value in supplied if isinstance(value, str)))
+        if not ids or any(not re.fullmatch(r'<[!-;=?-~]{1,250}>', value) for value in ids):
+            raise ValueError('Invalid Message-ID')
+        provider = provider_by_id(provider_id)
+        if not provider_enabled_for(provider, 'browsing'):
+            raise ValueError('The provider must be enabled for browsing')
+        if not _claim_archive_inspection(check):
+            return self._json(429, {'error': 'Another archive check is running. Try again shortly.'})
+        connection = getattr(self, 'connection', None)
+        try:
+            results = {value: {'message_id': value, 'checks': []} for value in ids}
+            deadline = time.monotonic() + float(data.get('_test_timeout_seconds') or 10)
+            candidates = [provider, *providers_for_purpose('recovery', exclude_id=provider_id)[:4]]
+            with (check.watch_disconnect(connection) if connection else nullcontext()):
+                for candidate in candidates:
+                    pending = [item for item in results.values() if not item.get('provider')]
+                    if not pending or time.monotonic() >= deadline:
+                        break
+                    check()
+                    name = str(candidate.get('name') or candidate.get('host') or 'Provider')
+                    candidate_id = str(candidate.get('id') or '')
+                    account_key = _provider_account_key(candidate)
+                    now = time.monotonic()
+                    uncached: list[dict[str, Any]] = []
+                    with _ARCHIVE_AVAILABILITY_LOCK:
+                        for item in pending:
+                            cached = _ARCHIVE_AVAILABILITY_CACHE.get((account_key, item['message_id']))
+                            if cached and now - float(cached.get('ts', 0) or 0) <= ARCHIVE_AVAILABILITY_CACHE_TTL_SECONDS:
+                                _ARCHIVE_AVAILABILITY_CACHE.move_to_end((account_key, item['message_id']))
+                                status = str(cached['status'])
+                                item['checks'].append({'provider_id': candidate_id, 'provider': name, 'status': status, 'cached': True})
+                                if status == 'found':
+                                    item['provider'] = name
+                            else:
+                                uncached.append(item)
+                    if not uncached or time.monotonic() >= deadline:
+                        continue
+                    client = browse_client(candidate, wait=max(0.1, deadline - now), timeout=2, probe_capabilities=False)
+                    try:
+                        with check.track(client), _track_interactive_client(candidate_id, client):
+                            client.connect(cancel_check=check)
+                            for item in uncached:
+                                check()
+                                if time.monotonic() >= deadline:
+                                    break
+                                code, _ = client.command(f"STAT {item['message_id']}")
+                                status = 'found' if code == 223 else 'absent' if code == 430 else 'failed'
+                                item['checks'].append({'provider_id': candidate_id, 'provider': name, 'status': status})
+                                if status in {'found', 'absent'}:
+                                    with _ARCHIVE_AVAILABILITY_LOCK:
+                                        _ARCHIVE_AVAILABILITY_CACHE[(account_key, item['message_id'])] = {'status': status, 'ts': time.monotonic()}
+                                        _ARCHIVE_AVAILABILITY_CACHE.move_to_end((account_key, item['message_id']))
+                                        while len(_ARCHIVE_AVAILABILITY_CACHE) > ARCHIVE_AVAILABILITY_CACHE_MAX:
+                                            _ARCHIVE_AVAILABILITY_CACHE.popitem(last=False)
+                                if status == 'found':
+                                    item['provider'] = name
+                    except (OSError, NntpError) as exc:
+                        check()
+                        pending_checks = [item for item in uncached if not any(entry['provider_id'] == candidate_id for entry in item['checks'])]
+                        for item in pending_checks:
+                            item['checks'].append({'provider_id': candidate_id, 'provider': name, 'status': 'failed',
+                                                   'reason': classify_nntp_failure(exc)['label']})
+                    finally:
+                        client.abort()
+                        client.close()
+                for item in results.values():
+                    if item.get('provider'):
+                        continue
+                    for candidate in candidates:
+                        candidate_id = str(candidate.get('id') or '')
+                        if not any(entry.get('provider_id') == candidate_id for entry in item['checks']):
+                            name = str(candidate.get('name') or candidate.get('host') or 'Provider')
+                            item['checks'].append({'provider_id': candidate_id, 'provider': name, 'status': 'unchecked',
+                                                   'reason': 'Check timed out before this provider was queried'})
+            check()
+            return self._json(200, {'parts': list(results.values()), 'providers_considered': len(candidates)})
+        finally:
+            _release_archive_inspection()
+
+    def archive_nearby_api(self, data: dict[str, Any]):
+        provider_id = str(data.get('provider_id') or '')
+        group = str(data.get('group') or '')
+        article = data.get('article')
+        known = data.get('segments')
+        if not re.fullmatch(r'[a-zA-Z0-9.+_-]{1,255}', group) or type(article) is not int or not 0 < article < 2**63 - 256:
+            raise ValueError('An archive volume and newsgroup are required.')
+        slots = _archive_segment_identity(known) if isinstance(known, list) and len(known) <= 10000 else None
+        if not slots:
+            raise ValueError('Search nearby from a known archive volume.')
+        check = browse_session_cancel_check(provider_id, group, str(data.get('browse_session') or ''))
+        if check is None:
+            raise ValueError('Open the newsgroup first.')
+        check()
+        provider = provider_by_id(provider_id)
+        if not provider_enabled_for(provider, 'browsing'):
+            raise ValueError('The selected provider does not allow browsing.')
+        if not _claim_archive_inspection(check):
+            return self._json(429, {'error': 'Another archive check is running. Try again shortly.'})
+        try:
+            checks = []
+            deadline = time.monotonic() + 8
+            with check.watch_disconnect(self.connection):
+                for candidate in [provider, *providers_for_purpose('recovery', exclude_id=provider_id)[:2]]:
+                    local_number = article if candidate['id'] == provider_id else 0
+                    check()
+                    if time.monotonic() >= deadline:
+                        break
+                    checks.append(self._archive_nearby_scan(candidate, group, local_number, slots, deadline, check))
+            check()
+            return self._json(200, {'checks': checks})
+        finally:
+            _release_archive_inspection()
+
+    def _archive_nearby_scan(self, provider: dict[str, Any], group: str, article: int, slots: dict[int, str],
+                             deadline: float, check: BrowseCancellation) -> dict[str, Any]:
+        result: dict[str, Any] = {'provider': provider.get('name') or provider.get('host'), 'matches': []}
+        left = max(0.1, deadline - time.monotonic())
+        client = browse_client(provider, wait=left, timeout=min(1.5, left), probe_capabilities=False)
+        try:
+            with check.track(client), _track_interactive_client(str(provider.get('id') or ''), client):
+                client.connect(cancel_check=check)
+                client.group(group)
+                if not article:
+                    for message_id in list(slots.values())[:2]:
+                        lines = client._archive_probe_lines(f'STAT {message_id}', 4096, deadline, check)
+                        response = next(lines, b'').split()
+                        if len(response) >= 3 and response[0] == b'223' and response[1].isdigit() and response[2] == message_id.encode('ascii'):
+                            article = int(response[1])
+                            if 0 < article < 2**63 - 256:
+                                break
+                        article = 0
+                if not article:
+                    return {**result, 'reason': 'Provider did not return a group-local number for its known Message-ID.'}
+                low, high = max(1, article - 256), article + 256
+                response_deadline = min(deadline, time.monotonic() + 3)
+                lines = client._archive_overview_lines(low, high, 320 * 1024, response_deadline, check)
+                if not next(lines, b'').startswith(b'224 '):
+                    return {**result, 'reason': 'Provider did not return an overview for this range.'}
+                headers = []
+                complete = False
+                for line in lines:
+                    if line == b'.':
+                        complete = True
+                        break
+                    headers.append(line)
+                rows = [row for row in parse_overview(headers) if low <= row['article'] <= high]
+                anchor = next((row for row in rows if row['article'] == article), None)
+                return {**result, 'matches': archive_nearby_candidates(anchor, rows, slots), 'low': low, 'high': high,
+                        'headers': len(rows), 'range_complete': complete}
+        except (OSError, NntpError) as error:
+            check()
+            return {**result, 'reason': classify_nntp_failure(error)['label']}
+        finally:
+            client.abort()
+            client.close()
 
     def group_search_start_api(self, data: dict[str, Any]):
         result = GROUP_SEARCH_MANAGER.start(
@@ -14286,6 +17195,7 @@ class AppHandler(SimpleHTTPRequestHandler):
             int(data.get("page", 1) or 1),
             int(data.get("page_size", DEFAULT_ARTICLE_LIMIT) or DEFAULT_ARTICLE_LIMIT),
         )
+        result["articles"] = annotate_spam_scores(result["articles"])
         return self._json(200, result)
 
     def group_search_cancel_api(self, data: dict[str, Any]):
@@ -14316,11 +17226,20 @@ class AppHandler(SimpleHTTPRequestHandler):
         cached = cached_preview_result(full_token, filename, media)
         if cached:
             return self._json(200, cached)
-        settings = json_read(SETTINGS_FILE, {"preview_limit_mb": DEFAULT_PREVIEW_LIMIT_MB})
+        settings = current_settings()
         max_mb = max(10, min(4096, int(settings.get("preview_limit_mb", DEFAULT_PREVIEW_LIMIT_MB))))
+        preload = bool(data.get("preload"))
         try:
-            result = run_preview_task(prepare_preview, provider, group, segments, media, max_mb, cancel_check)
+            watch = cancel_check.watch_disconnect(self.connection) if cancel_check is not None else nullcontext()
+            with watch:
+                result = run_preview_task(
+                    prepare_preview, provider, group, segments, media, max_mb, cancel_check,
+                    speculative_cancel=cancel_check if preload and cancel_check is not None else None,
+                    provider=provider, cancel_check=cancel_check, rank=SLOT_WORK if preload else SLOT_CLICK,
+                )
         except Exception as exc:
+            if preload and cancel_check is not None and cancel_check.preempted:
+                return self._json(200, {"deferred": True, "reason": "preview-busy"})
             return self._json(422, preview_error_info(exc))
         return self._json(200, result)
 
@@ -14354,15 +17273,29 @@ class AppHandler(SimpleHTTPRequestHandler):
             if cached:
                 _browse_perf_counter(mode, "thumbnail_cache_hits", 1)
                 return self._json(200, timed_payload({"kind": "image", "filename": media.get("filename") or "image", **cached}))
-            settings = json_read(SETTINGS_FILE, {"preview_limit_mb": DEFAULT_PREVIEW_LIMIT_MB})
+            settings = current_settings()
             max_mb = max(10, min(4096, int(settings.get("preview_limit_mb", DEFAULT_PREVIEW_LIMIT_MB))))
             requested_lanes = max(1, min(3, int(data.get("thumbnail_lanes", 1) or 1)))
             configured_connections = max(1, int(provider.get("connections", 20) or 20))
             lane_cap = 1 if configured_connections < 16 else (2 if configured_connections < 32 else 3)
             parallel_lanes = min(requested_lanes, lane_cap)
+            thumbnail_only = data.get('thumbnail_only') is True
+            if thumbnail_only:
+                if cancel_check is None or configured_connections < 3:
+                    return self._json(200, timed_payload({'deferred': True}))
+                max_mb, parallel_lanes = min(max_mb, 4), 1
             try:
-                result = run_preview_task(prepare_image_thumbnail, provider, group, segments, media, max_mb, cancel_check, parallel_lanes, mode, perf_mode=mode, perf_stage_prefix="thumbnail")
+                watch = cancel_check.watch_disconnect(self.connection) if thumbnail_only else nullcontext()
+                with watch:
+                    extra = (True,) if thumbnail_only else ()
+                    result = run_preview_task(prepare_image_thumbnail, provider, group, segments, media, max_mb,
+                                              cancel_check, parallel_lanes, mode, *extra, perf_mode=mode,
+                                              perf_stage_prefix="thumbnail",
+                                              speculative_cancel=cancel_check if thumbnail_only else None,
+                                              provider=provider, cancel_check=cancel_check)
             except Exception as exc:
+                if thumbnail_only and cancel_check.preempted:
+                    return self._json(200, timed_payload({'deferred': True, 'reason': 'preview-busy'}))
                 info = preview_error_info(exc)
                 _browse_perf_counter(mode, "thumbnail_failures", 1)
                 failure_code = re.sub(r"[^a-z0-9_-]+", "-", str(info.get("error_code") or "preview_failed").strip().casefold()).strip("-")[:48] or "preview_failed"
@@ -14415,7 +17348,13 @@ class AppHandler(SimpleHTTPRequestHandler):
                     "partial": False, "cached": True, "method": "persistent-cache",
                 }))
             try:
-                result = run_preview_task(prepare_video_thumbnail, provider, group, segments, media, cancel_check, mode, perf_mode=mode, perf_stage_prefix="video_thumbnail")
+                watch = cancel_check.watch_disconnect(self.connection) if cancel_check is not None else nullcontext()
+                with watch:
+                    result = run_preview_task(
+                        prepare_video_thumbnail, provider, group, segments, media, cancel_check, mode,
+                        perf_mode=mode, perf_stage_prefix="video_thumbnail",
+                        provider=provider, cancel_check=cancel_check,
+                    )
             except Exception as exc:
                 info = preview_error_info(exc)
                 _browse_perf_counter(mode, "video_thumbnail_failures", 1)
@@ -14462,19 +17401,30 @@ class AppHandler(SimpleHTTPRequestHandler):
         return self._json(200, {"ok": True, "removed": removed, "token": token, "visual_blank": visual_blank})
 
     def cache_clear_api(self, data: dict[str, Any]):
+        _cancel_speculative_preview_work()
         removed = 0
+        errors = 0
         for pattern in ("*.jpg", "*.full", "*.small.json"):
             for path in THUMB_CACHE_DIR.glob(pattern):
                 try:
                     path.unlink(missing_ok=True)
                     removed += 1
                 except OSError:
-                    pass
+                    errors += 1
         _thumbnail_catalog_clear()
         _mark_thumbnail_stats_dirty()
-        return self._json(200, {"ok": True, "removed": removed, **thumbnail_cache_stats(force=True)})
+        _clear_archive_inspection_caches()
+        cache_generation = _bump_media_cache_generation()
+        return self._json(200, {
+            "ok": errors == 0,
+            "removed": removed,
+            "errors": errors,
+            "cache_generation": cache_generation,
+            **thumbnail_cache_stats(force=True),
+        })
 
     def preview_cache_clear_api(self, data: dict[str, Any]):
+        _cancel_speculative_preview_work()
         removed = 0
         removed_bytes = 0
         errors = 0
@@ -14493,11 +17443,16 @@ class AppHandler(SimpleHTTPRequestHandler):
                     errors += 1
         except OSError:
             errors += 1
+        with _preview_lock:
+            _preview_tokens.clear()
+        _clear_archive_inspection_caches()
+        cache_generation = _bump_media_cache_generation()
         return self._json(200, {
             "ok": errors == 0,
             "removed": removed,
             "removed_bytes": removed_bytes,
             "errors": errors,
+            "cache_generation": cache_generation,
             "folder": str(CACHE_DIR),
         })
 
@@ -14557,6 +17512,93 @@ class AppHandler(SimpleHTTPRequestHandler):
                                 "source_name": name, "files": files, "file_count": len(files),
                                 "total_bytes": total_bytes, "total_segments": total_segments,
                                 "groups": sorted(groups)[:50]})
+
+    def archive_recovery_review_api(self, data: dict[str, Any]):
+        provider_id = str(data.get('provider_id') or '')
+        group = str(data.get('group') or '')
+        session = str(data.get('browse_session') or '')
+        check = browse_session_cancel_check(provider_id, group, session)
+        if check is None:
+            raise ValueError('Open the archive in Browse before comparing an NZB.')
+        check()
+        manifest_token = str(data.get('token') or '')
+        manifest = _nzb_inspect_get(manifest_token)['parsed']
+        files, volumes = manifest['files'], data.get('volumes')
+        if not isinstance(volumes, list) or len(volumes) > 100 or len(files) > 2000:
+            raise ValueError('Compare up to 100 visible archive volumes and 2,000 NZB files at a time.')
+        if sum(len(entry['segments']) for entry in files) > 100000:
+            raise ValueError('Compare an NZB with up to 100,000 segments at a time.')
+        matches = _archive_recovery_matches(files, volumes, group)
+        candidates = _archive_recovery_candidates(files, volumes, group, {item['index'] for item in matches})
+        revision = _archive_recovery_provider_revision()
+        download_provider = resolve_provider_for_purpose(provider_id, 'downloads')
+        check()
+        token = secrets.token_hex(24)
+        now = time.monotonic()
+        with _archive_recovery_lock:
+            for key, saved in list(_archive_recovery_reviews.items()):
+                if saved['expires'] <= now and saved['state'] != 'queuing':
+                    _archive_recovery_reviews.pop(key)
+            if len(_archive_recovery_reviews) >= 32:
+                raise ValueError('Archive review is busy. Try again shortly.')
+            _archive_recovery_reviews[token] = {
+                'expires': now + 600, 'provider': provider_id, 'group': group, 'session': session,
+                'revision': revision, 'manifest': manifest_token, 'state': 'reviewing',
+                'matches': {item['index'] for item in matches},
+            }
+        return self._json(200, {'review': token, 'matches': matches, 'candidates': candidates,
+                                'release_title': next(iter(manifest.get('meta', {}).get('title', [])), '')[:200] if matches else '',
+                                'download_provider': download_provider.get('name') or download_provider.get('host')})
+
+    def archive_recovery_queue_api(self, data: dict[str, Any]):
+        token = str(data.get('review') or '')
+        selected = data.get('selected')
+        name = str(data.get('collection_name') or '').strip()[:160]
+        if not re.fullmatch(r'[0-9a-f]{48}', token) or not isinstance(selected, list) or not 1 <= len(selected) <= 100 or any(
+            type(index) is not int or not 0 <= index < 2000 for index in selected
+        ):
+            raise ValueError('Select the matching volumes to queue.')
+        selected = sorted(set(selected))
+        selection_key = hashlib.sha256(json.dumps([selected, name], separators=(',', ':')).encode()).hexdigest()
+        saved = _archive_recovery_saved_receipt(token, selection_key)
+        if saved is not None:
+            return self._json(200, saved)
+        with _archive_recovery_lock:
+            review = _archive_recovery_reviews.get(token)
+            if not review or review['expires'] <= time.monotonic():
+                raise ValueError('Archive review expired. Compare the NZB again.')
+            if not set(selected) <= review['matches']:
+                raise ValueError('Only volumes with matching Message-IDs can be queued from this review.')
+            if review['state'] != 'reviewing':
+                raise SettingsConflict('A submission was already attempted. Check Downloads before submitting again.')
+            check = browse_session_cancel_check(review['provider'], review['group'], review['session'])
+            check()
+            if review['revision'] != _archive_recovery_provider_revision():
+                raise SettingsConflict('Providers changed. Compare the NZB again with the current configuration.')
+            manifest = _nzb_inspect_get(review['manifest'])['parsed']
+            saved = _archive_recovery_reserve(token, selection_key, [manifest['files'][index] for index in selected],
+                                              review['group'])
+            if saved is not None:
+                return self._json(200, saved)
+            review.update(state='queuing')
+        try:
+            result = DOWNLOAD_MANAGER.add_nzb_selection(
+                review['provider'], {**manifest, 'archive_recovery': True}, selected, name or manifest['name'])
+        except ValueError:
+            _archive_recovery_release(token)
+            with _archive_recovery_lock:
+                review.update(state='reviewing')
+            raise
+        except Exception:
+            with _archive_recovery_lock:
+                review.update(state='attempted')
+            raise
+        try:
+            receipt = _archive_recovery_record_receipt(token, result)
+        finally:
+            with _archive_recovery_lock:
+                review.update(state='attempted')
+        return self._json(200, receipt)
 
     def nzb_import_selection_api(self, data: dict[str, Any]):
         provider_id = str(data.get("provider_id") or "").strip()
@@ -14727,13 +17769,10 @@ class AppHandler(SimpleHTTPRequestHandler):
         path = str(result.get('folder') or '').strip()
         if not path:
             return self._json(200, {'ok': True, 'cancelled': True, 'folder': str(DOWNLOAD_DIR)})
-        settings = json_read(SETTINGS_FILE, {})
-        settings = settings if isinstance(settings, dict) else {}
-        settings['download_folder'] = path
-        return self.settings_api(settings)
+        return self.settings_api({'download_folder': path})
 
     def choose_watch_folder_api(self, data: dict[str, Any]):
-        current = json_read(SETTINGS_FILE, {})
+        current = _download_settings_snapshot()
         current = current if isinstance(current, dict) else {}
         initial_path = str(current.get('watch_folder') or DEFAULT_WATCH_FOLDER)
         result = _native_folder_picker(initial_path, 'Choose the NewzDeck NZB watch folder')
@@ -14742,9 +17781,8 @@ class AppHandler(SimpleHTTPRequestHandler):
         path = str(result.get('folder') or '').strip()
         if not path:
             return self._json(200, {'ok': True, 'cancelled': True, 'folder': initial_path})
-        Path(path).mkdir(parents=True, exist_ok=True)
-        current['watch_folder'] = path
-        return self.settings_api(current)
+        _managed_folder(path, Path(DEFAULT_WATCH_FOLDER), 'watch-nzb').mkdir(parents=True, exist_ok=True)
+        return self.settings_api({'watch_folder': path})
 
     def _add_automation_root(self, kind: str, raw_path: str):
         kind = str(kind or '').strip().lower()
@@ -14753,7 +17791,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         path = str(raw_path or '').strip().strip('"')
         if not path:
             raise ValueError('Choose or enter a root folder path.')
-        folder = Path(path)
+        folder = PORTABLE.path(path, within='library') if PORTABLE else Path(path)
         if not folder.exists() or not folder.is_dir():
             raise ValueError(f'Folder does not exist or is not accessible: {path}')
         normalized = os.path.normpath(str(folder))
@@ -14848,6 +17886,9 @@ class AppHandler(SimpleHTTPRequestHandler):
             library=MEDIA_AUTOMATION._library()
             config=MEDIA_AUTOMATION._config()
             profiles=MEDIA_AUTOMATION._profiles()
+            if PORTABLE:
+                library=MEDIA_AUTOMATION.portable_library_for_restore(library)
+                config=MEDIA_AUTOMATION.portable_config_for_restore(config)
             backup={
                 'format':'NewzDeckBackup','schema':2,'created_with':APP_VERSION,
                 'created':datetime.now().astimezone().isoformat(timespec='seconds'),
@@ -14888,7 +17929,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         }
 
     def _write_pre_restore_safety_backup(self, snapshot: dict[str, Any]) -> str:
-        folder=DATA_DIR/'backups'; folder.mkdir(parents=True,exist_ok=True)
+        folder=(USER_ROOT if PORTABLE else DATA_DIR)/'backups'; folder.mkdir(parents=True,exist_ok=True)
         stamp=datetime.now().strftime('%Y%m%d-%H%M%S')
         path=folder/f'NewzDeck-PreRestore-{stamp}.json'
         json_write(path,{'format':'NewzDeckInternalSafetyBackup','schema':1,'created_with':APP_VERSION,'created':datetime.now().astimezone().isoformat(timespec='seconds'),'snapshot':snapshot})
@@ -14920,10 +17961,12 @@ class AppHandler(SimpleHTTPRequestHandler):
         json_write(MEDIA_AUTOMATION.indexers_file,snapshot.get('indexers') if isinstance(snapshot.get('indexers'),list) else [])
         json_write(MEDIA_AUTOMATION.profiles_file,snapshot.get('profiles') if isinstance(snapshot.get('profiles'),list) else [])
         old_settings=snapshot.get('settings') if isinstance(snapshot.get('settings'),dict) else {}
-        _settings_json_write(old_settings)
+        with _SETTINGS_SAVE_WRITE_LOCK:
+            _settings_json_write(old_settings)
+            _invalidate_settings_snapshots()
         old_folder=str(old_settings.get('download_folder') or '').strip()
         if old_folder:
-            DOWNLOAD_DIR=Path(old_folder).expanduser()
+            DOWNLOAD_DIR=_managed_folder(old_folder, DEFAULT_DOWNLOAD_DIR, 'downloads')
         self._clear_automation_config_caches()
         try: DOWNLOAD_MANAGER.request_sync()
         except Exception: pass
@@ -14966,16 +18009,16 @@ class AppHandler(SimpleHTTPRequestHandler):
     def _sanitize_restore_paths(self, restored: dict[str, Any], current: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         out=self._backup_json_clone(restored,{}) if isinstance(restored,dict) else {}
         warnings=[]
-        for key,label in (('download_folder','Download folder'),('watch_folder','NZB watch folder')):
+        for key,label,subtree in (('download_folder','Download folder','downloads'),('watch_folder','NZB watch folder','watch-nzb')):
             value=str(out.get(key) or '').strip()
             if not value: continue
-            try: usable=Path(value).expanduser().is_dir()
-            except OSError: usable=False
+            try: usable=_managed_folder(value, DEFAULT_DOWNLOAD_DIR, subtree).is_dir()
+            except (ValueError, OSError): usable=False
             if not usable:
                 old=str(current.get(key) or '').strip()
                 if old: out[key]=old
                 else: out.pop(key,None)
-                warnings.append(f'{label} was not available on this PC, so the current local path was kept.')
+                warnings.append(f'{label} was unavailable, so the current folder was kept.')
         return out,warnings
 
     def config_restore_api(self, data: dict[str, Any]):
@@ -15012,6 +18055,9 @@ class AppHandler(SimpleHTTPRequestHandler):
         # Automation configuration. A user-supplied TMDB key is handled separately.
         current_auto=current.get('automation_config') if isinstance(current.get('automation_config'),dict) else {}
         restored_config=self._backup_json_clone(config,{})
+        if PORTABLE:
+            restored_config = MEDIA_AUTOMATION.portable_config_for_restore(restored_config)
+            library = MEDIA_AUTOMATION.portable_library_for_restore(library)
         for key in ('metadata_installation_secret_protected','metadata_access_token_protected','metadata_authenticated_at'):
             if key in current_auto: restored_config[key]=current_auto[key]
             else: restored_config.pop(key,None)
@@ -15043,7 +18089,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         return self._json(200,{'ok':True,'settings':saved_settings,'warnings':warnings,'safety_backup':safety_path,'restored_kind':'complete' if has_secrets else 'configuration','restart_recommended':False})
 
     def downloads_open_folder_api(self, data: dict[str, Any]):
-        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        _download_dir_snapshot().mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32" and SERVICE_MODE:
             tray_helper_request('open_path', path=str(DOWNLOAD_DIR), timeout=10)
         elif sys.platform == "win32":
@@ -15064,11 +18110,13 @@ class AppHandler(SimpleHTTPRequestHandler):
             raise ValueError("Select at least one media item")
         if len(items) > 50:
             raise ValueError("Download up to 50 items at a time")
-        settings = json_read(SETTINGS_FILE, {"preview_limit_mb": DEFAULT_PREVIEW_LIMIT_MB})
+        settings = current_settings()
         max_mb = max(10, min(4096, int(settings.get("preview_limit_mb", DEFAULT_PREVIEW_LIMIT_MB))))
         saved = []
         errors = []
-        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        cancel_check = browse_session_cancel_check(str(provider.get('id') or ''), group, str(data.get('browse_session') or ''))
+        directory = _download_dir_snapshot()
+        directory.mkdir(parents=True, exist_ok=True)
         for item in items:
             try:
                 segments = item.get("segments") or []
@@ -15076,13 +18124,15 @@ class AppHandler(SimpleHTTPRequestHandler):
                 result = run_preview_task(prepare_preview, provider, group, segments, media, max_mb, cancel_check)
                 source = Path(_preview_tokens[result["token"]]["path"])
                 name = re.sub(r"[^A-Za-z0-9._ -]+", "_", result["filename"]).strip() or source.name
-                dest = DOWNLOAD_DIR / name
+                dest = directory / name
                 stem, suffix = dest.stem, dest.suffix
                 n = 2
                 while dest.exists() and dest.stat().st_size != source.stat().st_size:
-                    dest = DOWNLOAD_DIR / f"{stem} ({n}){suffix}"
+                    dest = directory / f"{stem} ({n}){suffix}"
                     n += 1
                 if not dest.exists():
+                    if PORTABLE:
+                        PORTABLE.path(dest, within='downloads')
                     shutil.copy2(source, dest)
                 saved.append({"filename": dest.name, "path": str(dest), "size": dest.stat().st_size})
             except Exception as exc:
@@ -15138,11 +18188,53 @@ class AppHandler(SimpleHTTPRequestHandler):
         return self._json(200, {"ok": True, "handoff": True, "message": "Update staged. Setup will open directly, close NewzDeck, update it, restore the background runtime, and reopen automatically."})
 
     def settings_api(self, data: dict[str, Any], respond: bool = True):
+        with _SETTINGS_SAVE_WRITE_LOCK:
+            settings = self._save_settings_locked(data, restoring=not respond)
+        try:
+            DOWNLOAD_MANAGER.request_sync()
+        except Exception:
+            pass
+        return self._json(200, settings) if respond else settings
+
+    def _save_settings_locked(self, data: dict[str, Any], *, restoring: bool):
         global DOWNLOAD_DIR
-        current = json_read(SETTINGS_FILE, {})
-        if not isinstance(current, dict):
+        global _settings_revision, _browser_tabs_revision
+        try:
+            current = _read_settings_for_update()
+        except SettingsConflict:
+            if not restoring:
+                raise
             current = {}
+        old_group_keys = set(current.get('group_states') or {}) if isinstance(current.get('group_states'), dict) else set()
+        tab_change = 'browser_tabs' in data or 'active_browser_tab' in data
+        group_change = None
+        if not restoring:
+            if tab_change and data.get('browser_tabs_revision') != _browser_tabs_revision_token():
+                raise SettingsConflict('Tabs changed in another NewzDeck window. Reload before saving tabs again.')
+            patch = data.get('group_state_patch')
+            if 'group_states' in data:
+                raise SettingsConflict('Reload NewzDeck to save newsgroup preferences with the current interface.')
+            if patch is not None:
+                if not isinstance(patch, dict):
+                    raise ValueError('Invalid newsgroup preferences')
+                group_change = _patch_group_settings(current, patch, data.get('settings_revision', ''))
+            elif 'settings_revision' in data and not str(data['settings_revision']).startswith(_settings_epoch + ':'):
+                raise SettingsConflict('Settings changed. Reload the saved preferences and try again.')
         merged = {**current, **data}
+        if "browse_edit_patch" in data:
+            edits = dict(current.get("browse_edits") or [])
+            patch = data["browse_edit_patch"]
+            if not isinstance(patch, list) or len(patch) > 500:
+                raise ValueError("Invalid Browse edit batch")
+            for row in patch:
+                if not isinstance(row, list) or len(row) != 2 or not all(isinstance(value, str) for value in row):
+                    raise ValueError("Invalid Browse edit")
+                edits[row[0]] = row[1]
+            merged["browse_edits"] = [list(item) for item in edits.items()]
+        desktop_browser = str(merged.get('desktop_browser') or 'auto').lower()
+        if desktop_browser not in {'auto', 'chrome', 'firefox', 'edge'}:
+            desktop_browser = 'auto'
+        pane_width = merged.get('groups_pane_width')
         thumb_size = str(merged.get("thumbnail_size", DEFAULT_THUMBNAIL_SIZE)).lower()
         if thumb_size not in {"small", "medium", "large", "xlarge"}:
             thumb_size = DEFAULT_THUMBNAIL_SIZE
@@ -15150,7 +18242,7 @@ class AppHandler(SimpleHTTPRequestHandler):
         if view_mode not in {"gallery", "list"}:
             view_mode = DEFAULT_VIEW_MODE
         content_filter = str(merged.get("content_filter", DEFAULT_CONTENT_FILTER)).lower()
-        if content_filter not in {"images", "videos", "media", "all"}:
+        if content_filter not in _BROWSER_PERF_ALLOWED_MODES:
             content_filter = DEFAULT_CONTENT_FILTER
         download_organization = str(merged.get("download_organization", DEFAULT_DOWNLOAD_ORGANIZATION)).lower()
         if download_organization not in {"flat", "newsgroup", "kind", "newsgroup_kind"}:
@@ -15217,6 +18309,7 @@ class AppHandler(SimpleHTTPRequestHandler):
                 "acknowledged_high": max(0, int(item.get("acknowledged_high", 0) or 0)),
                 "updated_ts": max(0, int(float(item.get("updated_ts", 0) or 0))),
             }
+        spam_filter_level = merged.get("spam_filter_level")
         settings = {
             "article_limit": max(25, min(2000, int(merged.get("article_limit", DEFAULT_ARTICLE_LIMIT)))),
             "preview_limit_mb": max(10, min(4096, int(merged.get("preview_limit_mb", DEFAULT_PREVIEW_LIMIT_MB)))),
@@ -15236,11 +18329,19 @@ class AppHandler(SimpleHTTPRequestHandler):
             "bookmark_folders": bookmark_folders,
             "recent_groups": [str(x).strip() for x in (merged.get("recent_groups") or []) if str(x).strip()][:20],
             "group_states": dict(list((merged.get("group_states") or {}).items())[-100:]) if isinstance(merged.get("group_states"), dict) else {},
+            "browse_edits": [row for row in (merged.get("browse_edits") or []) if isinstance(row, list) and len(row) == 2 and all(isinstance(value, str) for value in row)],
             "blocked_posters": sorted({str(x).strip() for x in (merged.get("blocked_posters") or []) if str(x).strip()})[:500],
+            "spam_filter_level": spam_filter_level if type(spam_filter_level) is int and 0 <= spam_filter_level <= 3 else 0,
             "group_seen_high": dict(list((merged.get("group_seen_high") or {}).items())[-500:]) if isinstance(merged.get("group_seen_high"), dict) else {},
             "group_read_states": group_read_states,
-            "browser_tabs": [dict(x) for x in (merged.get("browser_tabs") or []) if isinstance(x, dict)][:20],
+            "browser_tabs": [dict(x) for x in (merged.get("browser_tabs") or []) if isinstance(x, dict)][:BROWSER_TAB_LIMIT],
             "active_browser_tab": str(merged.get("active_browser_tab") or "")[:80],
+            "desktop_browser": desktop_browser,
+            "desktop_private_browsing": merged.get('desktop_private_browsing') is not False,
+            "easynews_web_enabled": merged.get('easynews_web_enabled') is True,
+            "groups_pane_width": max(240, min(640, pane_width)) if type(pane_width) is int else None,
+            "last_browse_provider": str(merged.get('last_browse_provider') or '').strip()[:100],
+            "ui_theme": str(merged.get('ui_theme') or '')[:40],
             "disk_reserve_gb": max(0.25, min(50.0, float(merged.get("disk_reserve_gb", 1.0) or 1.0))),
             "post_processing": bool(merged.get("post_processing", DEFAULT_POST_PROCESSING)),
             "auto_repair": bool(merged.get("auto_repair", DEFAULT_AUTO_REPAIR)),
@@ -15268,25 +18369,41 @@ class AppHandler(SimpleHTTPRequestHandler):
             "bandwidth_schedule_limit_mb_s": max(0.1, min(5000.0, float(merged.get("bandwidth_schedule_limit_mb_s", DEFAULT_BANDWIDTH_SCHEDULE_LIMIT_MB_S) or DEFAULT_BANDWIDTH_SCHEDULE_LIMIT_MB_S))),
             "completion_notification": bool(merged.get("completion_notification", DEFAULT_COMPLETION_NOTIFICATION)),
             "completion_open_folder": bool(merged.get("completion_open_folder", DEFAULT_COMPLETION_OPEN_FOLDER)),
+            "header_index_enabled": bool(merged.get("header_index_enabled", False)),
+            "header_index_limit_mb": max(32, min(4096, int(float(merged.get("header_index_limit_mb", 256) or 256)))),
         }
+        if PORTABLE:
+            settings["ui_theme"] = settings['ui_theme'] or 'night'
+            settings.update(completion_notification=False, completion_open_folder=False)
+            watch = _managed_folder(settings["watch_folder"], Path(DEFAULT_WATCH_FOLDER), "watch-nzb")
+            settings["watch_folder"] = str(watch)
         requested_folder = str(settings.get("download_folder") or "").strip()
         if requested_folder:
-            candidate = Path(requested_folder).expanduser()
+            candidate = _managed_folder(requested_folder, DEFAULT_DOWNLOAD_DIR, "downloads")
             candidate.mkdir(parents=True, exist_ok=True)
             if not candidate.is_dir():
                 raise ValueError("Download folder is not a directory")
-            DOWNLOAD_DIR = candidate
             settings["download_folder"] = str(candidate)
         else:
-            DOWNLOAD_DIR = DEFAULT_DOWNLOAD_DIR
-            DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            settings["download_folder"] = str(DOWNLOAD_DIR)
+            candidate = DEFAULT_DOWNLOAD_DIR
+            candidate.mkdir(parents=True, exist_ok=True)
+            settings["download_folder"] = str(candidate)
         _settings_json_write(settings)
-        try:
-            DOWNLOAD_MANAGER.request_sync()
-        except Exception:
-            pass
-        return self._json(200, settings) if respond else settings
+        DOWNLOAD_DIR = candidate
+        if restoring:
+            _invalidate_settings_snapshots()
+        elif group_change:
+            key, fields = group_change
+            _settings_revision += 1
+            for evicted in old_group_keys - settings['group_states'].keys():
+                _group_setting_revisions[(evicted, '*')] = _settings_revision
+            for field in fields:
+                _group_setting_revisions[(key, field)] = _settings_revision
+            if len(_group_setting_revisions) > 4096:
+                _invalidate_settings_snapshots()
+        if tab_change and not restoring:
+            _browser_tabs_revision += 1
+        return {**settings, 'settings_revision': _settings_revision_token(), 'browser_tabs_revision': _browser_tabs_revision_token()}
 
     def serve_thumbnail(self, token: str):
         if not re.fullmatch(r"[0-9a-f]{32}", token or ""):
@@ -15316,6 +18433,8 @@ class AppHandler(SimpleHTTPRequestHandler):
     def serve_media(self, token: str, attachment: bool = False):
         with _preview_lock:
             item = _preview_tokens.get(token)
+            if item:
+                item["used"] = time.time()
         if not item:
             candidates = list(CACHE_DIR.glob(f"{token}.*"))
             candidates = [p for p in candidates if not p.name.endswith(".part")]
@@ -15448,15 +18567,38 @@ def _deferred_thumbnail_maintenance() -> None:
     except Exception:
         pass
 
+class PortableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def main():
     preferred_port = int(os.environ.get('NEWZDECK_PORT', str(DEFAULT_PORT)) or DEFAULT_PORT)
-    port = find_available_port(start=max(1, min(65510, preferred_port)))
+    if PORTABLE:
+        try:
+            httpd = PortableHTTPServer((HOST, preferred_port if 49152 <= preferred_port <= 65535 else 0), AppHandler)
+        except OSError:
+            httpd = PortableHTTPServer((HOST, 0), AppHandler)
+        port = httpd.server_port
+        try:
+            json_write(PORTABLE.port_record, {"port": port, "package_id": PORTABLE.package_id,
+                                              "runtime_generation": PORTABLE.generation})
+        except Exception:
+            httpd.server_close()
+            raise
+    else:
+        port = find_available_port(start=max(1, min(65510, preferred_port)))
+        httpd = ThreadingHTTPServer((HOST, port), AppHandler)
     url = f"http://{HOST}:{port}"
-    httpd = ThreadingHTTPServer((HOST, port), AppHandler)
     threading.Thread(target=_deferred_backend_managers_start, name="backend-managers-start", daemon=True).start()
     threading.Thread(target=_deferred_preview_maintenance, name="preview-maintenance", daemon=True).start()
     threading.Thread(target=_deferred_thumbnail_maintenance, name="thumbnail-maintenance", daemon=True).start()
-    port_file = os.environ.get("NEWZDECK_PORT_FILE", os.environ.get("USENET_BROWSER_PORT_FILE", "")).strip()
+    port_file = "" if PORTABLE else os.environ.get("NEWZDECK_PORT_FILE", os.environ.get("USENET_BROWSER_PORT_FILE", "")).strip()
     if port_file:
         try:
             Path(port_file).write_text(str(port), encoding="utf-8")
@@ -15480,7 +18622,7 @@ def main():
     safe_print(f"\nNewzDeck v{APP_VERSION}" + (" [Background Service]" if SERVICE_MODE else ""))
     safe_print(f"Local app: {url}")
     safe_print("Press Ctrl+C to stop.\n")
-    if os.environ.get("NEWZDECK_NO_OPEN", os.environ.get("USENET_BROWSER_NO_OPEN", "0")) != "1":
+    if not PORTABLE and os.environ.get("NEWZDECK_NO_OPEN", os.environ.get("USENET_BROWSER_NO_OPEN", "0")) != "1":
         threading.Timer(0.7, lambda: webbrowser.open(url)).start()
     try:
         httpd.serve_forever()
@@ -15489,6 +18631,8 @@ def main():
     finally:
         DOWNLOAD_MANAGER.stop()
         httpd.server_close()
+        if DATA_DIR.is_dir():
+            _save_name_resolution_cache()
         if port_file:
             try:
                 pf = Path(port_file)
